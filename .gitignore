@@ -1,0 +1,35 @@
+# API keys and local secrets
+api-key.txt
+9router default key.txt
+key.txt
+api_key.txt
+*.key
+.env
+.env.*
+!api-key.txt.example
+
+# Runtime logs and exported reports (may contain account names/emails)
+logs/
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+
+# macOS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Editor and temporary files
+*.swp
+*.swo
+*.bak
+*.tmp
+.vscode/
+.idea/
