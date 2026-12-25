@@ -17,8 +17,10 @@ OBSERVED (measured on the running instance) or ASSUMPTION.
 
 ## 1. What the program is
 
-A single-file, dependency-free terminal client for a local 9Router instance
-(`http://127.0.0.1:20128` by default). It is a *combo tester*: it lists the combos that
+A single-file, dependency-free terminal companion tool for a local
+[9Router](https://github.com/decolua/9router) instance (`http://127.0.0.1:20128` by
+default). It is not a standalone application; it connects to a running 9Router gateway
+and reads its local SQLite database read-only. It is a *combo tester*: it lists the combos that
 9Router exposes, lets you pick one with the arrow keys, fires a real streaming chat
 request through that combo, and reports:
 
@@ -892,7 +894,7 @@ classes for data, no logging framework, module-level constants at the top, one s
 
 ## 16. Quick facts for an agent
 
-- Single file, 3669 lines, 147346 bytes, mode 755, Python 3, stdlib only.
+- Single file, 4283 lines, 171074 bytes, mode 755, Python 3, stdlib only.
 - Entry point: `main()`; interactive path: `App(key, source).loop()`.
 - Everything the UI shows is derived from three sources: `/v1/models`, two SQLite
   tables, and one streaming chat completion.
@@ -1253,3 +1255,18 @@ changes applied to `9router-combo-tester.command`:
   reports, CLI logging (`cli-test-members`, `cli-self-test`), `--no-tui` exit code on
   failure, 403/timeout diagnosis, millisecond report filenames, secret-cache mtime
   invalidation, and `NINEROUTER_TEST_TIMEOUT <= 0` rejection.
+
+### 18.9 Full audit & hardening (2026-12-25)
+
+Full details and provenance are recorded in `CHANGELOG.md`:
+
+- **Commit 1 (`2c844b0`)**: initial project created in Hermes with DeepSeek v4.1 Flash
+  and prepared for GitHub.
+- **Commit 2**: comprehensive audit and bugfixes performed in Antigravity with Gemini
+  Helium (High) covering secret scrubbing/truncate-after-scrub, WAL/OAuth secret cache
+  invalidation, SQLite URI escaping, provider refresh crashes (`KeyError`/`IndexError`),
+  locked cancellation race handling, `EOF` busy-loop fix, full CSI/UTF-8 `read_key()`,
+  `SIGTERM`/`SIGHUP` terminal restoration, alias merging when absent from `/v1/models`,
+  strict non-empty completion checks, response/error read caps, `diagnose()` ordering,
+  `--no-tui` non-ANSI output, mutually exclusive/validated CLI flags, cross-platform
+  clipboard fallback, and `decolua/9router` companion-tool documentation.

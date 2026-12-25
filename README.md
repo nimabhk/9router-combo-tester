@@ -1,6 +1,8 @@
 # 9Router Combo Tester
 
-A single-file, dependency-free interactive terminal client (`.command`) and CLI diagnostic tool for a local 9Router gateway instance (`http://127.0.0.1:20128` by default).
+A single-file, dependency-free interactive terminal client (`.command`) and CLI diagnostic **companion tool** for [9Router](https://github.com/decolua/9router) (`http://127.0.0.1:20128` by default).
+
+> **Note:** This project is a companion utility for [9Router](https://github.com/decolua/9router) ([9router.com](https://9router.com)) — it is **not** a standalone application. You need a running 9Router instance to list combos, inspect providers, and run requests.
 
 - Lists 9Router combos and provider prefixes with connection health from 9Router's SQLite database (read-only).
 - Sends real streaming requests (or batch/direct upstream probes) and reports TTFT, total latency, HTTP status, exact answering upstream model IDs, token usage, and structured failure diagnosis.
@@ -9,8 +11,8 @@ A single-file, dependency-free interactive terminal client (`.command`) and CLI 
 ## Requirements
 
 - **Python 3** (standard library only; no third-party packages required)
-- **macOS** recommended (double-click `.command` launcher and `pbcopy` clipboard support; CLI works on POSIX terminals with `termios`/`tty`)
-- A running 9Router instance (default: `http://127.0.0.1:20128`)
+- **macOS** recommended (double-click `.command` launcher and `pbcopy` clipboard support; CLI works on POSIX terminals with `termios`/`tty`, and clipboard falls back to `wl-copy`/`xclip`/`xsel`/`clip`)
+- A running [9Router](https://github.com/decolua/9router) instance (default: `http://127.0.0.1:20128`)
 
 ## Setup
 
@@ -105,6 +107,12 @@ Inside the providers section (`p`), press `enter` on a provider to inspect its m
 - `logs/` and key files (`api-key.txt`, `.env`, etc.) are excluded by `.gitignore`.
 - The tool never prints or intentionally logs raw API keys and applies regex + literal key scrubbing before writing logs, reports, or UI output.
 - For technical internals, see [9router-combo-tester.md](./9router-combo-tester.md).
+
+## Related
+
+- Upstream gateway: [decolua/9router](https://github.com/decolua/9router) ([9router.com](https://9router.com))
+- Technical reference: [9router-combo-tester.md](./9router-combo-tester.md)
+- Changelog & provenance: [CHANGELOG.md](./CHANGELOG.md)
 
 ## License
 

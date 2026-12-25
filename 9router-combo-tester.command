@@ -78,6 +78,9 @@ import termios
 import threading
 import time
 import tty
+import math
+import signal
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -99,15 +102,16 @@ def _script_dir():
 BASE_DIR = _script_dir()
 PARENT_DIR = os.path.dirname(BASE_DIR)
 
-HOST = os.environ.get("NINEROUTER_HOST", "http://127.0.0.1:20128")
-DB_PATH = os.environ.get(
-    "NINEROUTER_DB", os.path.expanduser("~/.9router/db/data.sqlite")
+HOST = (os.environ.get("NINEROUTER_HOST") or "http://127.0.0.1:20128").strip().rstrip("/") or "http://127.0.0.1:20128"
+DB_PATH = os.path.expanduser(
+    (os.environ.get("NINEROUTER_DB") or "").strip() or "~/.9router/db/data.sqlite"
 )
 HERMES_ENV = os.path.expanduser("~/.hermes/.env")
 
 # key file names searched next to the script (project root), then one level up
 KEY_NAMES = ("api-key.txt", "9router default key.txt", "key.txt", "api_key.txt")
-ENV_KEY_FILE = os.environ.get("NINEROUTER_KEY_FILE")
+_raw_env_key_file = (os.environ.get("NINEROUTER_KEY_FILE") or "").strip()
+ENV_KEY_FILE = os.path.expanduser(_raw_env_key_file) if _raw_env_key_file else None
 
 
 def _key_candidates():
@@ -173,7 +177,7 @@ def current_profile(mode=None):
     if ENV_TIMEOUT:
         try:
             val = float(ENV_TIMEOUT)
-            if val > 0:
+            if math.isfinite(val) and val > 0:
                 prof["timeout"] = val
         except ValueError:
             pass
@@ -232,14 +236,26 @@ def dim(text):
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_MAX_BODY_BYTES = 16 * 1024 * 1024
+_MAX_ERROR_BYTES = 64 * 1024
+
+
+def _char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Cc", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
 def visible_len(text):
-    return len(_ANSI_RE.sub("", str(text)))
+    clean = _ANSI_RE.sub("", str(text))
+    return sum(_char_width(ch) for ch in clean)
 
 
 def _truncate_ansi(text, max_vis):
-    """Truncate text to at most max_vis visible chars without splitting ANSI escapes."""
+    """Truncate text to at most max_vis display cols without splitting ANSI escapes."""
     text = str(text)
     if max_vis <= 0:
         return ""
@@ -254,12 +270,14 @@ def _truncate_ansi(text, max_vis):
                 out.append(m.group(0))
                 i = m.end()
                 continue
-            # drop an incomplete or unrecognized escape sequence cleanly
-            break
-        if vis >= max_vis:
+            # skip a lone/unrecognized ESC byte without dropping trailing text
+            i += 1
+            continue
+        cw = _char_width(text[i])
+        if vis + cw > max_vis:
             break
         out.append(text[i])
-        vis += 1
+        vis += cw
         i += 1
     return "".join(out)
 
@@ -283,13 +301,13 @@ def hint_bar(sc, pairs, indent=2):
     pairs = [("key", "label"), ...]. Keeps one short line when it fits and wraps
     the rest onto a second/third line instead of squeezing everything together.
     """
-    width = max(24, sc.width - indent)
+    width = max(1, sc.width - indent)
     sep = c(" . ", "grey")
     lines, cur = [], ""
     for key, label in pairs:
         tok = bold(c(key, "yellow")) + " " + c(label, "grey")
         if visible_len(tok) > width:
-            tok = _truncate_ansi(tok, width - 1) + RESET + "~"
+            tok = _truncate_ansi(tok, max(0, width - 1)) + RESET + ("~" if width > 0 else "")
         nxt = tok if not cur else cur + sep + tok
         if visible_len(nxt) > width and cur:
             lines.append(cur)
@@ -311,17 +329,37 @@ def human_ms(seconds):
 
 
 def wrap(text, width):
-    words, lines, line = text.split(), [], ""
-    for w in words:
-        if not line:
-            line = w
-        elif len(line) + 1 + len(w) <= width:
-            line += " " + w
-        else:
+    text = str(text or "")
+    if width <= 0:
+        return [text] if text else [""]
+    lines = []
+    for para in text.splitlines() or [""]:
+        words = para.split()
+        if not words:
+            lines.append("")
+            continue
+        line = ""
+        for w in words:
+            while visible_len(w) > width:
+                head = _truncate_ansi(w, width)
+                if not head:
+                    head = w[0]
+                if line:
+                    lines.append(line)
+                    line = ""
+                lines.append(head)
+                w = w[len(head):]
+            if not w:
+                continue
+            if not line:
+                line = w
+            elif visible_len(line) + 1 + visible_len(w) <= width:
+                line += " " + w
+            else:
+                lines.append(line)
+                line = w
+        if line:
             lines.append(line)
-            line = w
-    if line:
-        lines.append(line)
     return lines or [""]
 
 
@@ -333,10 +371,12 @@ def pretty_path(path):
     if not path:
         return "(none)"
     full = os.path.realpath(os.path.abspath(path))
-    home = os.path.expanduser("~")
+    home = os.path.realpath(os.path.expanduser("~"))
     for base, prefix in ((BASE_DIR, "."), (PARENT_DIR, "..")):
         if full == base or full.startswith(base + os.sep):
             return os.path.join(prefix, os.path.relpath(full, base))
+    if full == home:
+        return "~"
     if full.startswith(home + os.sep):
         return "~" + full[len(home):]
     return full
@@ -347,16 +387,20 @@ def load_key():
     for candidate in KEY_CANDIDATES:
         try:
             with open(candidate, "r", encoding="utf-8") as fh:
-                raw = fh.read().strip()
-            if raw:
-                return raw.splitlines()[0].strip(), candidate
+                for line in fh:
+                    val = line.strip()
+                    if val and not val.startswith("#"):
+                        return val, candidate
         except OSError:
             continue
     try:
         with open(HERMES_ENV, "r", encoding="utf-8") as fh:
             for line in fh:
-                if line.startswith("NINEROUTER_KEY="):
-                    val = line.split("=", 1)[1].strip().strip("'\"")
+                stripped = line.strip()
+                if stripped.startswith("export "):
+                    stripped = stripped[7:].strip()
+                if stripped.startswith("NINEROUTER_KEY="):
+                    val = stripped.split("=", 1)[1].strip().strip("'\"")
                     if val:
                         return val, HERMES_ENV
     except OSError:
@@ -367,21 +411,25 @@ def load_key():
 def mask(key):
     if not key:
         return "(none)"
+    if len(key) <= 6:
+        return "***"
     if len(key) <= 12:
         return key[:3] + "..." + key[-2:]
     return key[:6] + "..." + key[-4:]
 
 
 def http_get(path, key, timeout=15):
-    req = urllib.request.Request(HOST + path, headers={"Authorization": "Bearer " + key})
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    req = urllib.request.Request(HOST + path, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read()
+        return resp.status, resp.read(_MAX_BODY_BYTES)
 
 
 def fetch_models(key):
     status, body = http_get("/v1/models", key)
     payload = json.loads(body.decode("utf-8", "replace"))
-    return payload.get("data", [])
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return data if isinstance(data, list) else []
 
 
 def fetch_health(key):
@@ -400,30 +448,31 @@ def fetch_health(key):
     return info
 
 
+def _sqlite_ro_uri(path):
+    return "file:%s?mode=ro" % urllib.parse.quote(os.path.abspath(path), safe="/")
+
+
 def fetch_combo_members():
     """Read combo definitions straight from the 9Router SQLite file (read-only)."""
     members, updated = {}, {}
-    if not os.path.exists(DB_PATH):
+    rows, ok = _db_rows_checked("select name, models, updatedAt from combos")
+    if not ok:
         return members, updated
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True)
+    for name, models, upd in rows:
         try:
-            for name, models, upd in con.execute("select name, models, updatedAt from combos"):
-                try:
-                    parsed = json.loads(models) if isinstance(models, str) else models
-                except Exception:
-                    parsed = []
-                members[name] = [str(m) for m in (parsed or [])]
-                updated[name] = str(upd or "")
-        finally:
-            con.close()
-    except Exception:
-        pass
+            parsed = json.loads(models) if isinstance(models, str) else models
+        except Exception:
+            parsed = []
+        if not isinstance(parsed, list):
+            parsed = []
+        members[name] = [str(m) for m in parsed]
+        updated[name] = str(upd or "")
     return members, updated
 
 
 def fetch_connection_health():
     """Map provider prefix (and resolved alias) -> list of (label, status)."""
+    _fetch_catalog_rows()
     aliases = effective_alias_map()
     out = {}
     for info in fetch_providers_raw():
@@ -445,13 +494,19 @@ def fetch_connection_health():
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 
+_SECRET_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
 _KNOWN_SECRETS = None
 _KNOWN_SECRETS_SIG = None
+_KNOWN_SECRETS_TS = 0.0
+_SECRET_KEY_NAMES = frozenset(
+    ("apikey", "accesstoken", "refreshtoken", "idtoken", "clientsecret", "token", "secret", "password")
+)
 _SECRET_PATTERNS = (
-    (r"sk-[A-Za-z0-9_\-]{8,}", "sk-***"),
-    (r"\b(?:gsk_|hf_|nvapi-|tvly-|vck_|thk_|oc_|ydc-|cfut_|fc-|jina_)[A-Za-z0-9_\-]{20,}", None),
+    (r"\bsk-[A-Za-z0-9_\-]{8,}", "sk-***"),
+    (r"\b(gsk_|hf_|nvapi-|tvly-|vck_|thk_|oc_|ydc-|cfut_|fc_|jina_)[A-Za-z0-9_\-]{20,}", r"\1***"),
     (r"\bAQ\.[A-Za-z0-9_\-]{20,}", "AQ.***"),
-    (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "eyJ***"),
+    (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]+)?", "eyJ***"),
 )
 
 
@@ -463,53 +518,100 @@ def _file_mtime(path):
 
 
 def _invalidate_secret_cache():
-    global _KNOWN_SECRETS, _KNOWN_SECRETS_SIG
-    _KNOWN_SECRETS = None
-    _KNOWN_SECRETS_SIG = None
+    global _KNOWN_SECRETS, _KNOWN_SECRETS_SIG, _KNOWN_SECRETS_TS
+    with _SECRET_LOCK:
+        _KNOWN_SECRETS = None
+        _KNOWN_SECRETS_SIG = None
+        _KNOWN_SECRETS_TS = 0.0
+
+
+def _collect_secret_values(obj, found):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower().replace("_", "").replace("-", "")
+            if kl in _SECRET_KEY_NAMES and isinstance(v, str):
+                s = v.strip()
+                if len(s) >= 8:
+                    found.add(s)
+            elif isinstance(v, (dict, list)):
+                _collect_secret_values(v, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _collect_secret_values(item, found)
 
 
 def _known_secrets(force=False):
-    """Every stored provider key + the 9Router key, cached with mtime invalidation."""
-    global _KNOWN_SECRETS, _KNOWN_SECRETS_SIG
+    """Every stored provider secret + 9Router/mgmt keys, cached with mtime & WAL invalidation."""
+    global _KNOWN_SECRETS, _KNOWN_SECRETS_SIG, _KNOWN_SECRETS_TS
+    now = time.time()
+    with _SECRET_LOCK:
+        if not force and _KNOWN_SECRETS is not None and (now - _KNOWN_SECRETS_TS) < 0.5:
+            return _KNOWN_SECRETS
     key, key_src = None, None
     try:
         key, key_src = load_key()
     except Exception:
         pass
-    sig = (_file_mtime(DB_PATH), key_src, _file_mtime(key_src) if key_src else None, key)
-    if force or _KNOWN_SECRETS is None or _KNOWN_SECRETS_SIG != sig:
-        found = set()
-        try:
-            for (blob,) in _db_rows("select data from providerConnections"):
-                try:
-                    val = str((json.loads(blob or "{}") or {}).get("apiKey") or "").strip()
-                except Exception:
-                    continue
-                if len(val) >= 8:
-                    found.add(val)
-        except Exception:
-            pass
-        if key and len(key.strip()) >= 8:
-            found.add(key.strip())
-        _KNOWN_SECRETS = sorted(found, key=len, reverse=True)
-        _KNOWN_SECRETS_SIG = sig
-    return _KNOWN_SECRETS
+    mgmt = _MGMT_TOKEN if _MGMT_TOKEN else None
+    sig = (
+        _file_mtime(DB_PATH),
+        _file_mtime(DB_PATH + "-wal"),
+        _file_mtime(DB_PATH + "-shm"),
+        key_src,
+        _file_mtime(key_src) if key_src else None,
+        hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else None,
+        bool(mgmt),
+    )
+    with _SECRET_LOCK:
+        if not force and _KNOWN_SECRETS is not None and _KNOWN_SECRETS_SIG == sig:
+            _KNOWN_SECRETS_TS = now
+            return _KNOWN_SECRETS
+    found = set()
+    rows, db_ok = _db_rows_checked("select data from providerConnections")
+    if db_ok:
+        for (blob,) in rows:
+            try:
+                parsed = json.loads(blob or "{}")
+            except Exception:
+                continue
+            _collect_secret_values(parsed, found)
+    if key and len(key.strip()) >= 8:
+        found.add(key.strip())
+    if mgmt and len(mgmt) >= 8:
+        found.add(mgmt)
+    ordered = sorted(found, key=len, reverse=True)
+    with _SECRET_LOCK:
+        _KNOWN_SECRETS = ordered
+        if db_ok or not os.path.exists(DB_PATH):
+            _KNOWN_SECRETS_SIG = sig
+        else:
+            _KNOWN_SECRETS_SIG = None
+        _KNOWN_SECRETS_TS = now
+    return ordered
 
 
 def _scrub(text):
     """Never let a key or bearer token reach a log file or the screen."""
     if not text:
         return ""
-    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1***", str(text))
+    text = re.sub(r"(?i)(bearer\s+)\S{8,}", r"\1***", str(text))
     for pattern, repl in _SECRET_PATTERNS:
-        if repl is None:
-            text = re.sub(pattern, lambda m: m.group(0)[:5] + "***", text)
-        else:
-            text = re.sub(pattern, repl, text)
+        text = re.sub(pattern, repl, text)
     for secret in _known_secrets():
         if secret in text:
             text = text.replace(secret, "***")
     return text
+
+
+def _scrub_obj(val):
+    if isinstance(val, str):
+        return _scrub(val)
+    if isinstance(val, dict):
+        return {k: _scrub_obj(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_scrub_obj(v) for v in val]
+    return val
 
 
 def _now_stamp():
@@ -528,28 +630,40 @@ def log_event(record):
     """
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
-        path = os.path.join(LOGS_DIR, "tests-%s.jsonl" % time.strftime("%Y%m%d"))
-        row = {"ts": iso_now()}
+        now = datetime.datetime.now().astimezone()
+        path = os.path.join(LOGS_DIR, "tests-%s.jsonl" % now.strftime("%Y%m%d"))
+        row = {"ts": now.isoformat(timespec="milliseconds")}
         for key, val in record.items():
-            row[key] = _scrub(val) if isinstance(val, str) else val
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            row[key] = _scrub_obj(val)
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        with _LOG_LOCK:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         return path
     except Exception:
         return ""
 
 
-def _db_rows(sql, args=()):
+def _db_rows_checked(sql, args=()):
     if not os.path.exists(DB_PATH):
-        return []
+        return [], False
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True)
+        con = sqlite3.connect(_sqlite_ro_uri(DB_PATH), uri=True, timeout=5.0)
         try:
-            return con.execute(sql, args).fetchall()
+            return con.execute(sql, args).fetchall(), True
         finally:
             con.close()
     except Exception:
-        return []
+        return [], False
+
+
+def _db_rows(sql, args=()):
+    rows, _ = _db_rows_checked(sql, args)
+    return rows
 
 
 def fetch_provider_nodes():
@@ -558,6 +672,8 @@ def fetch_provider_nodes():
     for nid, ntype, name, data in _db_rows("select id, type, name, data from providerNodes"):
         try:
             blob = json.loads(data or "{}")
+            if not isinstance(blob, dict):
+                blob = {}
         except Exception:
             blob = {}
         nodes[str(nid)] = {
@@ -571,13 +687,34 @@ def fetch_provider_nodes():
     return nodes
 
 
+def _normalize_iso_frac(raw):
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$", raw)
+    if not m:
+        return raw
+    frac = (m.group(2) + "000000")[:6]
+    return "%s.%s%s" % (m.group(1), frac, m.group(3))
+
+
 def _parse_iso_ts(val):
-    """Parse an ISO-8601 timestamp to an aware UTC datetime, or None if invalid."""
-    raw = str(val or "").strip()
-    if not raw or raw == "None":
+    """Parse an ISO-8601 or numeric epoch timestamp to an aware UTC datetime, or None."""
+    if val is None or isinstance(val, bool):
         return None
-    if raw.endswith("Z"):
+    if isinstance(val, (int, float)):
+        if not math.isfinite(val) or val <= 0:
+            return None
+        secs = val / 1000.0 if val > 1e11 else float(val)
+        try:
+            return datetime.datetime.fromtimestamp(secs, tz=datetime.timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    raw = str(val).strip()
+    if not raw or raw.lower() in ("none", "null", "false", "0"):
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        return _parse_iso_ts(float(raw))
+    if raw.endswith(("Z", "z")):
         raw = raw[:-1] + "+00:00"
+    raw = _normalize_iso_frac(raw)
     try:
         dt = datetime.datetime.fromisoformat(raw)
     except ValueError:
@@ -589,14 +726,24 @@ def _parse_iso_ts(val):
 
 def _is_future_ts(val, now_utc=None):
     """Return True if val is an unexpired timestamp or a non-empty unparsable string."""
-    raw = str(val or "").strip()
-    if not raw or raw == "None":
+    if val is None or isinstance(val, bool):
         return False
-    dt = _parse_iso_ts(raw)
+    raw = str(val).strip()
+    if not raw or raw.lower() in ("none", "null", "false", "0"):
+        return False
+    dt = _parse_iso_ts(val)
     if dt is None:
         return True
     ref = now_utc or datetime.datetime.now(datetime.timezone.utc)
     return dt > ref
+
+
+def _safe_float(val, default=0.0):
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def fetch_providers_raw():
@@ -612,6 +759,8 @@ def fetch_providers_raw():
     ):
         try:
             blob = json.loads(data or "{}")
+            if not isinstance(blob, dict):
+                blob = {}
         except Exception:
             blob = {}
         psd = blob.get("providerSpecificData")
@@ -624,7 +773,7 @@ def fetch_providers_raw():
         all_locks = sorted(
             str(k)[len("modelLock_"):]
             for k, v in blob.items()
-            if str(k).startswith("modelLock_") and v not in (None, "", "None")
+            if str(k).startswith("modelLock_") and v not in (None, "", "None", "null", "false", 0, "0", False)
         )
         locks = sorted(
             str(k)[len("modelLock_"):]
@@ -637,7 +786,7 @@ def fetch_providers_raw():
             "name": str(name or ""),
             "provider": str(provider or ""),
             "active": bool(is_active),
-            "priority": float(priority or 0),
+            "priority": _safe_float(priority, 0.0),
             "status": str(blob.get("testStatus") or "unknown"),
             "errorCode": str(blob.get("errorCode") or ""),
             "lastError": str(blob.get("lastError") or ""),
@@ -664,8 +813,10 @@ def fetch_providers_raw():
         )
         if not rec["baseUrl"] and conn["baseUrl"]:
             rec["baseUrl"] = conn["baseUrl"]
+        # connections are ordered active desc, priority desc: do not let inactive override active
         if rec["apiType"] == "chat" and conn["apiType"] and conn["apiType"] != "chat":
-            rec["apiType"] = conn["apiType"]
+            if conn["active"] or not any(c["active"] for c in rec["connections"]):
+                rec["apiType"] = conn["apiType"]
         rec["connections"].append(conn)
     return sorted(merged.values(), key=lambda x: x["prefix"])
 
@@ -674,11 +825,15 @@ def fetch_provider_models(key):
     """9Router /v1/models grouped by provider prefix; combos excluded."""
     grouped = {}
     for m in fetch_models(key):
+        if not isinstance(m, dict):
+            continue
         owned = str(m.get("owned_by") or "")
         if owned.lower() == "combo":
             continue
         mid = str(m.get("id") or "")
         prefix = owned or (mid.split("/", 1)[0] if "/" in mid else "")
+        if not prefix:
+            continue
         grouped.setdefault(prefix, []).append(mid)
     for prefix in grouped:
         grouped[prefix].sort()
@@ -697,14 +852,23 @@ def provider_id_alias_map():
     if _ALIAS_MAP is not None:
         return _ALIAS_MAP
     found = {}
-    exe = shutil.which("9router")
     candidates = []
+    exe = shutil.which("9router")
     if exe:
         pkg = os.path.dirname(os.path.realpath(exe))
         candidates.append(os.path.join(pkg, "src", "cli", "utils", "modelSelector.js"))
+    for fallback_exe in ("/opt/homebrew/bin/9router", "/usr/local/bin/9router", os.path.expanduser("~/.local/bin/9router")):
+        if os.path.exists(fallback_exe):
+            pkg = os.path.dirname(os.path.realpath(fallback_exe))
+            p = os.path.join(pkg, "src", "cli", "utils", "modelSelector.js")
+            if p not in candidates:
+                candidates.append(p)
+    read_any = False
     for path in candidates:
         try:
-            src = open(path, "r", encoding="utf-8").read()
+            with open(path, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            read_any = True
         except OSError:
             continue
         block = re.search(r"PROVIDER_ID_TO_ALIAS\s*=\s*\{(.*?)\}", src, re.S)
@@ -713,8 +877,9 @@ def provider_id_alias_map():
         for k, v in re.findall(r"""["']?([\w.-]+)["']?\s*:\s*["']([\w.-]+)["']""", block.group(1)):
             found[k] = v
         break
-    _ALIAS_MAP = found
-    return _ALIAS_MAP
+    if read_any:
+        _ALIAS_MAP = found
+    return found
 
 
 def _catalog_alias_map():
@@ -734,9 +899,9 @@ def _catalog_alias_map():
 
 
 def effective_alias_map():
-    """Combine 9Router's CLI alias map with prefixes observed in /api/models."""
-    merged = _catalog_alias_map()
-    merged.update(provider_id_alias_map())
+    """Combine 9Router's CLI alias map with unambiguous prefixes observed in /api/models."""
+    merged = dict(provider_id_alias_map())
+    merged.update(_catalog_alias_map())
     return merged
 
 
@@ -789,6 +954,7 @@ def fetch_providers(key):
                 "nodeName": "",
                 "baseUrl": "",
                 "apiType": "chat",
+                "_apiType_default": True,
                 "connections": [],
             }
     # builtin providers are stored under their provider id (codex, cloudflare-ai)
@@ -796,15 +962,23 @@ def fetch_providers(key):
     aliases = effective_alias_map()
     for pid in list(infos):
         alias = aliases.get(pid)
-        if not alias or alias == pid or alias not in infos:
+        if not alias or alias == pid:
             continue
-        src, dst = infos[pid], infos[alias]
+        src = infos.pop(pid)
+        if alias not in infos:
+            src["prefix"] = alias
+            infos[alias] = src
+            continue
+        dst = infos[alias]
         dst["connections"] = (dst.get("connections") or []) + (src.get("connections") or [])
-        for fld in ("baseUrl", "apiType", "nodeName"):
+        for fld in ("baseUrl", "nodeName"):
             if not dst.get(fld) and src.get(fld):
                 dst[fld] = src[fld]
-        del infos[pid]
+        if src.get("apiType") and (not dst.get("apiType") or dst.get("_apiType_default")):
+            dst["apiType"] = src["apiType"]
+            dst["_apiType_default"] = False
     for prefix, info in infos.items():
+        info.pop("_apiType_default", None)
         srv = list(grouped.get(prefix, []))
         listed = set(srv)
         stale = []
@@ -825,29 +999,53 @@ def fetch_providers(key):
     return infos
 
 
+def _join_api_url(base_url, suffix):
+    """Join an API suffix (e.g. '/models') safely onto base_url, validating http/https."""
+    parts = urllib.parse.urlsplit(str(base_url or "").strip())
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    path = parts.path.rstrip("/")
+    if not path.endswith(suffix):
+        path = path + suffix
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
+def _is_codex_conn(conn):
+    api_type = str(conn.get("apiType") or "").lower()
+    prov = str(conn.get("provider") or "").lower()
+    return api_type == "responses" or prov in ("codex", "cx")
+
+
 def _probe_models_one(conn):
-    out = {"name": conn.get("name") or "", "ok": False, "http": None, "sec": None, "count": 0, "ids": [], "error": "", "url": ""}
-    url = conn["baseUrl"].rstrip("/") + "/models"
+    out = {"name": _scrub(conn.get("name") or ""), "ok": False, "http": None, "sec": None, "count": 0, "ids": [], "error": "", "url": ""}
+    url = _join_api_url(conn.get("baseUrl"), "/models")
     out["url"] = url
+    if not url:
+        out["error"] = "invalid baseUrl scheme or host"
+        return out
     started = time.time()
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": "Bearer " + conn["key"],
-                "Accept": "application/json",
-                "User-Agent": "codex_cli_rs/0.200.0",
-                "originator": "codex_cli_rs",
-                "version": "0.200.0",
-            },
-        )
+        headers = {
+            "Authorization": "Bearer " + conn["key"],
+            "Accept": "application/json",
+        }
+        if _is_codex_conn(conn):
+            headers.update(
+                {
+                    "User-Agent": "codex_cli_rs/0.200.0",
+                    "originator": "codex_cli_rs",
+                    "version": "0.200.0",
+                }
+            )
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=25) as resp:
-            body = resp.read()
+            body = resp.read(_MAX_BODY_BYTES)
             out["http"] = resp.status
         out["sec"] = time.time() - started
         blob = json.loads(body.decode("utf-8", "replace"))
+        data = blob.get("data") if isinstance(blob, dict) else None
         ids = []
-        for item in blob.get("data", []) if isinstance(blob, dict) else []:
+        for item in data if isinstance(data, list) else []:
             if isinstance(item, dict) and item.get("id"):
                 ids.append(str(item["id"]))
         out["ids"] = ids
@@ -857,9 +1055,15 @@ def _probe_models_one(conn):
         out["http"] = exc.code
         out["sec"] = time.time() - started
         try:
-            out["error"] = _scrub(exc.read().decode("utf-8", "replace")[:400])
+            raw_err = exc.read(_MAX_ERROR_BYTES).decode("utf-8", "replace")
+            out["error"] = _scrub(raw_err)[:400]
         except Exception:
-            out["error"] = str(exc.reason)
+            out["error"] = _scrub(str(exc.reason))
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except Exception as exc:
         out["sec"] = time.time() - started
         out["error"] = _scrub("%s: %s" % (type(exc).__name__, exc))
@@ -903,11 +1107,20 @@ def upstream_catalog_probe(info):
 # 9Router management API (localhost, CLI token) + server model catalog + add
 # ---------------------------------------------------------------------------
 _MGMT_TOKEN = None
-_CATALOG_CACHE = {"ts": 0.0, "rows": []}
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_CACHE = {"ts": 0.0, "fail_ts": 0.0, "rows": [], "ok": False}
 
 
 def _nine_data_dir():
-    return os.path.dirname(os.path.dirname(DB_PATH))
+    derived = os.path.dirname(os.path.dirname(os.path.abspath(DB_PATH)))
+    if os.path.exists(os.path.join(derived, "machine-id")) or os.path.exists(
+        os.path.join(derived, "auth", "cli-secret")
+    ):
+        return derived
+    fallback = os.path.expanduser("~/.9router")
+    if os.path.exists(os.path.join(fallback, "machine-id")):
+        return fallback
+    return derived
 
 
 def mgmt_token():
@@ -916,19 +1129,21 @@ def mgmt_token():
     Built from local files only and never printed or logged.
     """
     global _MGMT_TOKEN
-    if _MGMT_TOKEN is not None:
+    if _MGMT_TOKEN:
         return _MGMT_TOKEN
     base = _nine_data_dir()
     try:
-        raw = open(os.path.join(base, "machine-id"), "r", encoding="utf-8").read().strip()
-        sec = open(os.path.join(base, "auth", "cli-secret"), "r", encoding="utf-8").read().strip()
+        with open(os.path.join(base, "machine-id"), "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        with open(os.path.join(base, "auth", "cli-secret"), "r", encoding="utf-8") as fh:
+            sec = fh.read().strip()
     except OSError:
-        raw, sec = "", ""
+        return ""
     if raw and sec:
         _MGMT_TOKEN = hashlib.sha256((raw + "9r-cli-auth" + sec).encode("utf-8")).hexdigest()[:16]
-    else:
-        _MGMT_TOKEN = ""
-    return _MGMT_TOKEN
+        _invalidate_secret_cache()
+        return _MGMT_TOKEN
+    return ""
 
 
 def mgmt_call(method, path, body=None, timeout=25):
@@ -953,16 +1168,28 @@ def mgmt_call(method, path, body=None, timeout=25):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
-            raw = resp.read().decode("utf-8", "replace")
+            raw = resp.read(_MAX_BODY_BYTES).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         status = exc.code
-        raw = exc.read().decode("utf-8", "replace")
+        try:
+            raw = exc.read(_MAX_ERROR_BYTES).decode("utf-8", "replace")
+        except Exception:
+            raw = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except Exception as exc:
         return 0, None, _scrub("%s: %s" % (type(exc).__name__, exc))
     try:
-        return status, json.loads(raw) if raw else {}, ""
+        parsed = json.loads(raw) if raw else {}
     except Exception:
-        return status, raw, "" if 200 <= status < 300 else _scrub(str(raw)[:200])
+        return status, raw, "" if 200 <= status < 300 else _scrub(str(raw))[:200]
+    err = ""
+    if not (200 <= status < 300):
+        err = _extract_error_msg(raw, "http %s" % status)
+    return status, parsed, err
 
 
 def fetch_vendor_models(info):
@@ -976,12 +1203,15 @@ def fetch_vendor_models(info):
     seen = []
     names = {}
     errors = []
+    aliases = effective_alias_map()
     for conn in info.get("connections") or []:
         cid = conn.get("id") or ""
         if not cid:
             continue
-        st, blob, err = mgmt_call("GET", "/api/providers/%s/models" % cid)
-        entry = {"name": conn.get("name") or "", "http": st, "count": 0, "error": ""}
+        cname = _scrub(conn.get("name") or "")
+        cid_q = urllib.parse.quote(str(cid), safe="")
+        st, blob, err = mgmt_call("GET", "/api/providers/%s/models" % cid_q)
+        entry = {"name": cname, "http": st, "count": 0, "error": ""}
         models = blob.get("models") if isinstance(blob, dict) else None
         if st == 200 and isinstance(models, list):
             for m in models:
@@ -990,7 +1220,7 @@ def fetch_vendor_models(info):
                 mid = str(m.get("id") or m.get("slug") or "").strip()
                 if not mid:
                     continue
-                bare = _bare_model_id(info["prefix"], mid)
+                bare = _bare_model_id(info["prefix"], mid, aliases)
                 if bare not in names:
                     seen.append(bare)
                     names[bare] = str(m.get("name") or m.get("display_name") or bare)
@@ -999,39 +1229,57 @@ def fetch_vendor_models(info):
             if not err:
                 err = "http %s" % st if st else "no response"
                 if isinstance(blob, dict) and blob.get("error"):
-                    err = str(blob["error"])[:160]
+                    eobj = blob["error"]
+                    emsg = eobj.get("message") if isinstance(eobj, dict) else eobj
+                    if emsg is not None:
+                        err = _scrub(str(emsg))[:160]
             entry["error"] = _scrub(err)
-            errors.append("%s: %s" % (conn.get("name") or cid[:8], entry["error"]))
+            errors.append("%s: %s" % (cname or cid[:8], entry["error"]))
         out["conns"].append(entry)
     out["ids"] = seen
     out["names"] = names
     out["sec"] = time.time() - started
     if not seen and errors:
-        out["error"] = "; ".join(errors)[:300]
+        out["error"] = _scrub("; ".join(errors))[:300]
     return out
 
 
 def invalidate_catalog_cache():
     global _CATALOG_CACHE
-    _CATALOG_CACHE = {"ts": 0.0, "rows": []}
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE = {"ts": 0.0, "fail_ts": 0.0, "rows": [], "ok": False}
 
 
 def _fetch_catalog_rows(force=False):
     global _CATALOG_CACHE
-    if force or (time.time() - _CATALOG_CACHE["ts"] > 300):
+    now = time.time()
+    with _CATALOG_LOCK:
+        snap = dict(_CATALOG_CACHE)
+    fresh = snap["ok"] and (now - snap["ts"] <= 300.0)
+    backing_off = snap["fail_ts"] > 0 and (now - snap["fail_ts"] <= 15.0)
+    if force or (not fresh and not backing_off):
         st, blob, _ = mgmt_call("GET", "/api/models", timeout=10)
         rows = blob.get("models") if isinstance(blob, dict) else None
         if st == 200 and isinstance(rows, list):
-            _CATALOG_CACHE = {"ts": time.time(), "rows": rows}
-        elif not _CATALOG_CACHE["rows"]:
-            # avoid hammering an unreachable mgmt API on every call within a short burst
-            _CATALOG_CACHE["ts"] = time.time() - 285.0
-    return _CATALOG_CACHE["rows"]
+            with _CATALOG_LOCK:
+                _CATALOG_CACHE = {"ts": time.time(), "fail_ts": 0.0, "rows": rows, "ok": True}
+            return rows
+        with _CATALOG_LOCK:
+            _CATALOG_CACHE = {
+                "ts": snap["ts"],
+                "fail_ts": time.time(),
+                "rows": snap["rows"],
+                "ok": False,
+            }
+        return snap["rows"]
+    return snap["rows"]
 
 
 def fetch_9router_catalog(prefix):
     """Models 9Router itself knows for a provider alias (GET /api/models, cached 5 min)."""
     rows = _fetch_catalog_rows()
+    with _CATALOG_LOCK:
+        fetch_ok = _CATALOG_CACHE["ok"]
     aliases = effective_alias_map()
     valid_provs = set(_provider_prefixes(prefix, aliases))
     head = prefix + "/"
@@ -1048,7 +1296,7 @@ def fetch_9router_catalog(prefix):
         if mid and mid not in out["ids"]:
             out["ids"].append(mid)
             out["names"][mid] = str(m.get("name") or mid)
-    if not rows:
+    if not rows and not fetch_ok:
         out["error"] = "9Router /api/models unavailable"
     return out
 
@@ -1089,7 +1337,13 @@ def fetch_provider_catalog(info):
     ]
     if not live["ids"]:
         probe = upstream_catalog_probe(info)
-        dids = [_bare_model_id(prefix, i, aliases) for i in (probe.get("ids") or [])]
+        dids = []
+        dseen = set()
+        for i in probe.get("ids") or []:
+            b = _bare_model_id(prefix, i, aliases)
+            if b and b not in dseen:
+                dseen.add(b)
+                dids.append(b)
         sources.append(
             {
                 "name": "direct",
@@ -1104,19 +1358,32 @@ def fetch_provider_catalog(info):
     tags, names = {}, {}
     for src in sources:
         for mid in src["ids"]:
-            tags.setdefault(mid, []).append(src["name"])
+            tl = tags.setdefault(mid, [])
+            if src["name"] not in tl:
+                tl.append(src["name"])
             if mid not in names:
                 names[mid] = (src.get("names") or {}).get(mid) or mid
     disabled = []
-    st, blob, _ = mgmt_call("GET", "/api/models/disabled?providerAlias=" + urllib.parse.quote(prefix))
-    if st == 200 and isinstance(blob, dict):
-        disabled = [str(x) for x in (blob.get("ids") or [])]
+    disabled_error = ""
+    st, blob, derr = mgmt_call("GET", "/api/models/disabled?providerAlias=" + urllib.parse.quote(prefix, safe=""))
+    if st == 200 and isinstance(blob, dict) and isinstance(blob.get("ids"), list):
+        disabled = [_bare_model_id(prefix, str(x), aliases) for x in blob["ids"] if x]
+    else:
+        disabled_error = derr or ("http %s" % st if st else "invalid response")
     new = []
     for mid in sorted(tags):
         if mid in cur_set:
             continue
         new.append({"id": mid, "name": names.get(mid, mid), "sources": tags[mid], "disabled": mid in disabled})
-    out = {"ts": iso_now(), "prefix": prefix, "current": cur, "sources": sources, "new": new, "disabled": disabled}
+    out = {
+        "ts": iso_now(),
+        "prefix": prefix,
+        "current": cur,
+        "sources": sources,
+        "new": new,
+        "disabled": disabled,
+        "disabled_error": _scrub(disabled_error),
+    }
     log_event(
         {
             "kind": "provider-catalog",
@@ -1138,9 +1405,14 @@ def add_model_to_provider(prefix, model_id, name=None):
     - otherwise -> register it as a custom model (POST /api/models/custom)
     Then verify by re-reading /v1/models and append a 'provider-add' log line.
     """
+    _fetch_catalog_rows()
     aliases = effective_alias_map()
     bare = _bare_model_id(prefix, model_id, aliases)
     result = {"prefix": prefix, "model": bare, "action": "", "ok": False, "http": None, "detail": ""}
+    if not bare:
+        result.update(action="abort", ok=False, detail="empty model id - aborting write")
+        log_event(dict({"kind": "provider-add"}, **result))
+        return result
     key, _ = load_key()
     try:
         listed = {_bare_model_id(prefix, m, aliases) for m in (fetch_provider_models(key).get(prefix) or [])}
@@ -1155,7 +1427,7 @@ def add_model_to_provider(prefix, model_id, name=None):
     prefix_q = urllib.parse.quote(prefix, safe="")
     bare_q = urllib.parse.quote(bare, safe="")
     st, blob, err = mgmt_call("GET", "/api/models/disabled?providerAlias=" + prefix_q)
-    if err or st != 200 or not isinstance(blob, dict):
+    if err or st != 200 or not isinstance(blob, dict) or not isinstance(blob.get("ids"), list):
         reason = err or ("http %s" % st if st else "invalid response")
         result.update(
             action="abort",
@@ -1165,7 +1437,7 @@ def add_model_to_provider(prefix, model_id, name=None):
         )
         log_event(dict({"kind": "provider-add"}, **result))
         return result
-    disabled = [str(x) for x in (blob.get("ids") or [])]
+    disabled = [_bare_model_id(prefix, str(x), aliases) for x in blob["ids"] if x]
     if bare in disabled:
         action = "enable"
         st, blob, err = mgmt_call("DELETE", "/api/models/disabled?providerAlias=%s&id=%s" % (prefix_q, bare_q))
@@ -1182,21 +1454,29 @@ def add_model_to_provider(prefix, model_id, name=None):
     elif not (200 <= (st or 0) < 300):
         detail = "http %s" % st
         if isinstance(blob, dict) and blob.get("error"):
-            detail = ("%s: %s" % (detail, blob["error"]))[:200]
+            detail = _scrub("%s: %s" % (detail, blob["error"]))[:200]
+    elif isinstance(blob, dict) and blob.get("error"):
+        detail = _scrub(str(blob["error"]))[:200]
     ok = False
     if not detail:
-        try:
-            for attempt in (0, 1, 2):
+        invalidate_catalog_cache()
+        last_exc = None
+        for attempt in (0, 1, 2):
+            try:
                 after = {_bare_model_id(prefix, m, aliases) for m in (fetch_provider_models(key).get(prefix) or [])}
                 if bare in after:
                     ok = True
+                    last_exc = None
                     break
-                if attempt < 2:
-                    time.sleep(1.0)
-            if not ok:
+            except Exception as exc:
+                last_exc = exc
+            if attempt < 2:
+                time.sleep(1.0)
+        if not ok:
+            if last_exc is not None:
+                detail = _scrub("verify failed: %s" % last_exc)
+            else:
                 detail = "write accepted (http %s) but model still missing from /v1/models after 2s - check the 9Router dashboard" % st
-        except Exception as exc:
-            detail = _scrub("verify failed: %s" % exc)
     result.update(action=action, ok=ok, http=st, detail=_scrub(detail))
     log_event(dict({"kind": "provider-add"}, **result))
     return result
@@ -1204,21 +1484,38 @@ def add_model_to_provider(prefix, model_id, name=None):
 
 def _extract_error_msg(body, fallback=""):
     """Extract a readable error string from an HTTP error body without returning 'None'."""
-    text = str(body or "")
+    if isinstance(body, (bytes, bytearray)):
+        text = body.decode("utf-8", "replace")
+    else:
+        text = str(body or "")
     try:
         blob = json.loads(text)
     except Exception:
-        return _scrub((text[:400] or fallback or "").strip())
+        return _scrub((text or fallback or "").strip())[:400]
     if isinstance(blob, dict):
         err = blob.get("error")
         if isinstance(err, dict):
-            msg = err.get("message") or json.dumps(err, ensure_ascii=False)[:400]
-            return _scrub(str(msg))
+            msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+            return _scrub(str(msg))[:400]
         if err is not None and str(err).strip():
-            return _scrub(str(err)[:400])
+            return _scrub(str(err))[:400]
         if blob.get("message"):
-            return _scrub(str(blob["message"])[:400])
-    return _scrub((text[:400] or fallback or "").strip())
+            return _scrub(str(blob["message"]))[:400]
+    return _scrub((text or fallback or "").strip())[:400]
+
+
+def _extract_message_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("text"):
+                parts.append(str(part["text"]))
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return ""
 
 
 def _parse_json_completion(body_bytes, result):
@@ -1228,28 +1525,30 @@ def _parse_json_completion(body_bytes, result):
     try:
         blob = json.loads(text)
     except Exception:
-        result["content"] = text[:4000]
+        result["content"] = _scrub(text)[:4000]
         result["error"] = "unparsable body"
         return result
     if not isinstance(blob, dict):
-        result["content"] = text[:4000]
+        result["content"] = _scrub(text)[:4000]
         result["error"] = "unexpected JSON response type (%s)" % type(blob).__name__
         return result
     if blob.get("error"):
         err = blob["error"]
         result["error"] = _scrub(
-            json.dumps(err, ensure_ascii=False)[:600] if isinstance(err, dict) else str(err)[:600]
-        )
+            json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
+        )[:600]
         return result
     models = result.setdefault("models", [])
-    if blob.get("model") and blob["model"] not in models:
+    if isinstance(blob.get("model"), str) and blob["model"] and blob["model"] not in models:
         models.append(blob["model"])
     choices = blob.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         msg = choices[0].get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            result["content"] = msg["content"]
-    elif not result["content"] and isinstance(blob.get("output"), list):
+        if isinstance(msg, dict):
+            result["content"] = _extract_message_text(msg.get("content"))
+    if not result["content"] and isinstance(blob.get("output_text"), str):
+        result["content"] = blob["output_text"]
+    if not result["content"] and isinstance(blob.get("output"), list):
         for item in blob["output"]:
             if not isinstance(item, dict):
                 continue
@@ -1259,11 +1558,11 @@ def _parse_json_completion(body_bytes, result):
     if isinstance(blob.get("usage"), dict):
         result["usage"] = blob["usage"]
     if result["content"].lstrip().startswith("[Error] "):
-        result["embedded_error"] = _scrub(result["content"].strip()[:500])
+        result["embedded_error"] = _scrub(result["content"].strip())[:500]
     result["ok"] = (
         (not result["error"])
         and (not result["embedded_error"])
-        and bool(result["content"] or models)
+        and bool(result["content"].strip())
     )
     return result
 
@@ -1291,7 +1590,7 @@ def upstream_direct_probe(info, model):
     bare = _bare_model_id(info["prefix"], model)
     api_type = (conn.get("apiType") or info.get("apiType") or "chat").lower()
     if api_type == "responses":
-        url = conn["baseUrl"].rstrip("/") + "/responses"
+        url = _join_api_url(conn.get("baseUrl"), "/responses")
         payload = {
             "model": bare,
             "input": "reply with exactly PONG9",
@@ -1307,7 +1606,7 @@ def upstream_direct_probe(info, model):
             "version": "0.200.0",
         }
     else:
-        url = conn["baseUrl"].rstrip("/") + "/chat/completions"
+        url = _join_api_url(conn.get("baseUrl"), "/chat/completions")
         payload = {
             "model": bare,
             "messages": [{"role": "user", "content": "reply with exactly PONG9"}],
@@ -1315,6 +1614,9 @@ def upstream_direct_probe(info, model):
             "max_tokens": 32,
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if not url:
+        out["error"] = "invalid baseUrl scheme or host"
+        return out
     headers["Authorization"] = "Bearer " + conn["key"]
     started = time.time()
     try:
@@ -1335,7 +1637,7 @@ def upstream_direct_probe(info, model):
             }
             ctype = (resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
-                body = resp.read()
+                body = resp.read(_MAX_BODY_BYTES)
                 result["total"] = time.time() - started
                 _parse_json_completion(body, result)
             else:
@@ -1343,11 +1645,11 @@ def upstream_direct_probe(info, model):
                 result["total"] = time.time() - started
                 result["models"] = result.get("models") or []
                 if result["content"].lstrip().startswith("[Error] "):
-                    result["embedded_error"] = _scrub(result["content"].strip()[:500])
+                    result["embedded_error"] = _scrub(result["content"].strip())[:500]
                 result["ok"] = (
                     (not result["error"])
                     and not result["embedded_error"]
-                    and bool(result["content"] or result["models"])
+                    and bool(result["content"].strip())
                 )
             out.update(result)
             out["mode"] = "direct-probe"
@@ -1355,9 +1657,14 @@ def upstream_direct_probe(info, model):
         out["http"] = exc.code
         out["total"] = time.time() - started
         try:
-            body = exc.read().decode("utf-8", "replace")[:600]
+            body = exc.read(_MAX_ERROR_BYTES).decode("utf-8", "replace")
         except Exception:
             body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         out["error"] = _extract_error_msg(body, str(exc.reason))
     except Exception as exc:
         elapsed = time.time() - started
@@ -1405,7 +1712,7 @@ def build_provider_report(info, catalog=None, direct=None, jobs=None, results=No
                 conn["status"],
                 conn["errorCode"] or "-",
                 ", ".join(conn["locks"]) or "-",
-                _scrub((conn["lastError"] or "-")[:140]).replace("|", "/").replace("\n", " "),
+                _scrub(conn["lastError"] or "-")[:140].replace("|", "/").replace("\r", " ").replace("\n", " "),
             )
         )
     lines.append("")
@@ -1437,7 +1744,7 @@ def build_provider_report(info, catalog=None, direct=None, jobs=None, results=No
                     src.get("name"),
                     src.get("count"),
                     human_ms(src.get("sec")),
-                    _scrub(src.get("error") or "-").replace("|", "/"),
+                    _scrub(src.get("error") or "-").replace("|", "/").replace("\r", " ").replace("\n", " "),
                 )
             )
         for src in catalog.get("sources") or []:
@@ -1507,7 +1814,7 @@ def build_provider_report(info, catalog=None, direct=None, jobs=None, results=No
         if direct.get("error"):
             lines.append("- error: %s" % _scrub(direct["error"]))
         if direct.get("content"):
-            lines.append("- reply: %s" % _scrub(direct["content"].strip()[:300]).replace("\n", " "))
+            lines.append("- reply: %s" % _scrub(direct["content"].strip()).replace("\r", " ").replace("\n", " ")[:300])
     if jobs is not None and results is not None:
         lines.append("")
         lines.append("## test results via 9Router")
@@ -1515,15 +1822,17 @@ def build_provider_report(info, catalog=None, direct=None, jobs=None, results=No
         lines.append("| # | model | run | status | http | ttft | total | chars | diagnosis / note |")
         lines.append("|---|---|---|---|---|---|---|---|---|")
         ok_n = 0
+        ran_n = 0
         for i, ((model, rep, tot), res) in enumerate(zip(jobs, results), start=1):
             if res is None:
                 lines.append("| %d | %s | - | not run | - | - | - | - | - |" % (i, model))
                 continue
+            ran_n += 1
             if res["ok"]:
                 ok_n += 1
-            label = "" if res["ok"] else diagnose(res)[0]
-            if res["ok"]:
-                label = _scrub((res.get("content") or "").strip().replace("\n", " ")[:40])
+                label = _scrub((res.get("content") or "").strip()).replace("\r", " ").replace("\n", " ")[:40]
+            else:
+                label = _scrub(diagnose(res)[0]).replace("\r", " ").replace("\n", " ")
             lines.append(
                 "| %d | %s | %s | %s | %s | %s | %s | %d | %s |"
                 % (
@@ -1539,7 +1848,13 @@ def build_provider_report(info, catalog=None, direct=None, jobs=None, results=No
                 )
             )
         lines.append("")
-        lines.append("summary: %d/%d pass" % (ok_n, len(jobs)))
+        not_run = len(jobs) - ran_n
+        summary = "summary: %d/%d pass" % (ok_n, ran_n)
+        if not_run:
+            summary += " (%d fail, %d not run of %d total)" % (ran_n - ok_n, not_run, len(jobs))
+        elif ran_n - ok_n:
+            summary += " (%d fail)" % (ran_n - ok_n)
+        lines.append(summary)
     lines.append("")
     return "\n".join(lines)
 
@@ -1548,15 +1863,21 @@ def save_provider_report(text, prefix):
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
-        base = os.path.join(LOGS_DIR, "provider-%s-%s" % (prefix.replace("/", "_"), stamp))
-        path = base + ".md"
-        n = 2
-        while os.path.exists(path):
-            path = "%s-%d.md" % (base, n)
-            n += 1
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        return path
+        safe_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(prefix or "")).strip("._-") or "provider"
+        base = os.path.join(LOGS_DIR, "provider-%s-%s" % (safe_prefix, stamp))
+        n = 1
+        while True:
+            path = (base + ".md") if n == 1 else ("%s-%d.md" % (base, n))
+            try:
+                with open(path, "x", encoding="utf-8") as fh:
+                    fh.write(text)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                return path
+            except FileExistsError:
+                n += 1
     except Exception:
         return ""
 
@@ -1579,7 +1900,7 @@ def diagnose(res):
             "timeout - no complete answer",
             "the stream did not finish inside the response timeout; try the next mode or check the provider",
         )
-    if res.get("embedded_error") or content.startswith("[Error] "):
+    if res.get("embedded_error") or (not (http and http >= 400) and content.startswith("[Error] ")):
         return (
             "upstream error inside the stream",
             "9Router turned an upstream response.failed event into reply text; treat it as FAIL, retry or fix the upstream",
@@ -1609,8 +1930,6 @@ def diagnose(res):
             "vendor disabled /v1/chat/completions",
             "this vendor only accepts the responses endpoint; reach it through a 9Router combo",
         )
-    if "upstream request failed" in low:
-        return ("upstream request failed", "vendor upstream rejected the call; retry or fall back")
     if "reasoning effort" in low:
         return (
             "reasoning_effort not accepted",
@@ -1619,11 +1938,17 @@ def diagnose(res):
     if "insufficient" in low and "balance" in low:
         return ("vendor account out of balance/quota", "top up the vendor key or use another connection")
     if http == 401 or "invalid api key" in low or "unauthorized" in low:
-        return ("9Router rejected the API key (401)", "check api-key.txt and the key file path")
+        if res.get("mode") == "direct-probe":
+            return ("vendor rejected the API key (401)", "check the provider connection API key in 9Router")
+        return ("rejected API key (401)", "check api-key.txt or the upstream provider connection key")
     if http == 429 or "rate limit" in low or "quota" in low:
         return ("rate limited / quota exhausted", "wait for the reset window or fall back")
-    if any(k in low for k in ("connection reset", "connection refused", "remotedisconnected", "nodename")):
+    if any(k in low for k in ("nodename", "name or service not known", "getaddrinfo", "temporary failure in name resolution")):
+        return ("DNS resolution failed", "check network/DNS or the provider baseUrl")
+    if any(k in low for k in ("connection reset", "connection refused", "remotedisconnected")):
         return ("connection dropped before completion", "9Router or the upstream closed the socket; retry")
+    if "upstream request failed" in low:
+        return ("upstream request failed", "vendor upstream rejected the call; retry or fall back")
     if http == 404:
         return ("404 not found", "check the model id or the endpoint")
     if http and http >= 500:
@@ -1641,77 +1966,84 @@ def _read_stream_lines(resp, result, state, started, cancel=None):
     """Consume an SSE stream (chat-completions or responses style) into result.
 
     Handles: chat `choices[].delta.content`, responses `response.output_text.delta`,
-    error objects, `response.failed` / `response.incomplete` events, `[DONE]`.
+    error objects, `response.failed` / `response.incomplete` events, multi-line
+    `data:` blocks, and `[DONE]`.
     """
     seen_models = result.setdefault("models", [])
-    for raw in resp:
-        if cancel is not None and cancel.is_set():
-            result["cancelled"] = True
-            break
-        result["raw_bytes"] += len(raw)
-        line = raw.decode("utf-8", "replace").strip()
-        if not line or not line.startswith("data:"):
-            continue
-        chunk = line[5:].strip()
+    data_buf = []
+
+    def _process_chunk(chunk):
         if chunk == "[DONE]":
-            break
+            return True
         try:
             obj = json.loads(chunk)
         except Exception:
-            continue
+            return False
         if not isinstance(obj, dict):
-            continue
+            return False
         if obj.get("error"):
             err = obj["error"]
-            result["error"] = (
-                json.dumps(err, ensure_ascii=False)[:600] if isinstance(err, dict) else str(err)[:600]
-            )
-            continue
+            if not result["error"]:
+                result["error"] = _scrub(
+                    json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
+                )[:600]
+            return True
         kind = str(obj.get("type") or "")
         resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else None
         if kind in ("error", "response.failed"):
             detail = obj.get("error") or (resp_obj or {}).get("error") or obj
-            result["error"] = _scrub(json.dumps(detail, ensure_ascii=False)[:600])
-            continue
+            if not result["error"]:
+                result["error"] = _scrub(json.dumps(detail, ensure_ascii=False))[:600]
+            return True
         if kind == "response.incomplete":
             inc = (resp_obj or {}).get("incomplete_details") or obj.get("incomplete_details") or {}
             reason = str((inc.get("reason") if isinstance(inc, dict) else "") or "unknown")
             if reason == "max_output_tokens" and result["content"].strip():
                 result["incomplete_reason"] = reason
-            else:
+            elif not result["error"]:
                 detail = obj.get("error") or (resp_obj or {}).get("error")
                 result["error"] = _scrub(
-                    json.dumps(detail, ensure_ascii=False)[:600]
+                    json.dumps(detail, ensure_ascii=False)
                     if detail
                     else "response.incomplete (%s)" % reason
-                )
-            continue
-        if result["ttft"] is None:
-            result["ttft"] = time.time() - started
+                )[:600]
+            return False
         model_id = obj.get("model") or (resp_obj or {}).get("model")
-        if model_id and model_id not in seen_models:
+        if isinstance(model_id, str) and model_id and model_id not in seen_models:
             seen_models.append(model_id)
         if obj.get("usage"):
             result["usage"] = obj["usage"]
         if (resp_obj or {}).get("usage"):
             result["usage"] = resp_obj["usage"]
+        prev_len = len(result["content"])
         if kind in ("response.output_text.delta", "response.text.delta") and isinstance(obj.get("delta"), str):
             result["content"] += obj["delta"]
         elif kind == "response.output_text.done" and not result["content"] and obj.get("text"):
             result["content"] = str(obj["text"])
-        for choice in obj.get("choices") or []:
-            if not isinstance(choice, dict):
-                continue
-            delta = choice.get("delta")
-            if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta["content"]:
-                result["content"] += delta["content"]
-            if choice.get("finish_reason"):
-                result["usage"] = obj.get("usage") or result["usage"]
+        choices = obj.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta["content"]:
+                    result["content"] += delta["content"]
+                if choice.get("finish_reason"):
+                    result["usage"] = obj.get("usage") or result["usage"]
         if kind in ("response.completed", "response.done") and resp_obj and not result["content"]:
-            for item in resp_obj.get("output") or []:
-                for part in (item.get("content") or []) if isinstance(item, dict) else []:
-                    if isinstance(part, dict) and part.get("text"):
-                        result["content"] += str(part["text"])
+            output_items = resp_obj.get("output")
+            if isinstance(output_items, list):
+                for item in output_items:
+                    if not isinstance(item, dict):
+                        continue
+                    parts = item.get("content")
+                    if not isinstance(parts, list):
+                        continue
+                    for part in parts:
+                        if isinstance(part, dict) and part.get("text"):
+                            result["content"] += str(part["text"])
+        if result["ttft"] is None and len(result["content"]) > prev_len and result["content"][prev_len:].strip():
+            result["ttft"] = time.time() - started
         if state is not None:
             state.update(
                 {
@@ -1722,6 +2054,42 @@ def _read_stream_lines(resp, result, state, started, cancel=None):
                     "models": list(seen_models),
                 }
             )
+        return False
+
+    stop = False
+    for raw in resp:
+        if cancel is not None and cancel.is_set():
+            result["cancelled"] = True
+            break
+        result["raw_bytes"] += len(raw)
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            if data_buf:
+                stop = _process_chunk("\n".join(data_buf).strip())
+                data_buf.clear()
+                if stop:
+                    break
+            continue
+        if line.startswith("data:"):
+            part = line[5:].lstrip(" ")
+            if part == "[DONE]":
+                if data_buf:
+                    _process_chunk("\n".join(data_buf).strip())
+                    data_buf.clear()
+                break
+            data_buf.append(part)
+            # handle single-line SSE payloads emitted without a trailing blank line
+            if len(data_buf) == 1:
+                try:
+                    json.loads(part)
+                except Exception:
+                    continue
+                stop = _process_chunk(data_buf.pop())
+                if stop:
+                    break
+    if not stop and data_buf and not result.get("cancelled"):
+        _process_chunk("\n".join(data_buf).strip())
+        data_buf.clear()
     result["models"] = seen_models
     return result
 
@@ -1730,10 +2098,17 @@ def _read_stream_lines(resp, result, state, started, cancel=None):
 # the actual test
 # ----------------------------------------------------------------------------
 def _abort_response(cancel_ref):
-    """Best-effort immediate abort of an in-flight HTTP stream socket."""
+    """Best-effort thread-safe immediate abort of an in-flight HTTP stream socket."""
     if not isinstance(cancel_ref, dict):
         return
-    resp = cancel_ref.get("resp")
+    lock = cancel_ref.get("lock")
+    if lock is not None:
+        with lock:
+            cancel_ref["aborted"] = True
+            resp = cancel_ref.get("resp")
+    else:
+        cancel_ref["aborted"] = True
+        resp = cancel_ref.get("resp")
     if resp is None:
         return
     try:
@@ -1799,30 +2174,57 @@ def run_test(model, key, timeout=None, cancel=None, state=None, cancel_ref=None)
     started = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            already_aborted = False
             if isinstance(cancel_ref, dict):
-                cancel_ref["resp"] = resp
+                lock = cancel_ref.get("lock")
+                if lock is not None:
+                    with lock:
+                        already_aborted = bool(cancel_ref.get("aborted"))
+                        if not already_aborted:
+                            cancel_ref["resp"] = resp
+                else:
+                    already_aborted = bool(cancel_ref.get("aborted"))
+                    if not already_aborted:
+                        cancel_ref["resp"] = resp
+            if already_aborted or (cancel is not None and cancel.is_set()):
+                result["cancelled"] = True
+                result["error"] = "cancelled"
+                result["total"] = time.time() - started
+                return result
             result["http"] = resp.status
             ctype = (resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
-                body = resp.read()
+                body = resp.read(_MAX_BODY_BYTES)
                 result["total"] = time.time() - started
+                if cancel is not None and cancel.is_set():
+                    result["cancelled"] = True
+                    result["error"] = "cancelled"
+                    return result
                 _parse_json_completion(body, result)
                 return result
             _read_stream_lines(resp, result, state, started, cancel=cancel)
         result["total"] = time.time() - started
         if result["content"].lstrip().startswith("[Error] "):
-            result["embedded_error"] = _scrub(result["content"].strip()[:500])
+            result["embedded_error"] = _scrub(result["content"].strip())[:500]
         result["ok"] = (
             (not result["error"])
             and (not result["cancelled"])
             and not result["embedded_error"]
-            and bool(result["content"] or result["models"])
+            and bool(result["content"].strip())
         )
     except urllib.error.HTTPError as exc:
         result["http"] = exc.code
         result["total"] = time.time() - started
-        body = exc.read().decode("utf-8", "replace")
-        result["content"] = body[:4000]
+        try:
+            body = exc.read(_MAX_ERROR_BYTES).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        result["content"] = _scrub(body)[:4000]
         result["error"] = _extract_error_msg(body, str(exc.reason))
     except Exception as exc:  # timeout, reset, refused, cancelled
         elapsed = time.time() - started
@@ -1844,7 +2246,12 @@ def run_test(model, key, timeout=None, cancel=None, state=None, cancel_ref=None)
                 result["error"] = _scrub("%s: %s" % (name, detail))
     finally:
         if isinstance(cancel_ref, dict):
-            cancel_ref["resp"] = None
+            lock = cancel_ref.get("lock")
+            if lock is not None:
+                with lock:
+                    cancel_ref["resp"] = None
+            else:
+                cancel_ref["resp"] = None
     return result
 
 
@@ -1854,11 +2261,11 @@ def run_test(model, key, timeout=None, cancel=None, state=None, cancel_ref=None)
 class Screen:
     def __init__(self):
         self.cols, self.rows = shutil.get_terminal_size((100, 32))
-        self.width = max(60, min(self.cols - 2, 108))
+        self.width = max(20, min(self.cols - 2, 108))
 
     def refresh_size(self):
         self.cols, self.rows = shutil.get_terminal_size((100, 32))
-        self.width = max(60, min(self.cols - 2, 108))
+        self.width = max(20, min(self.cols - 2, 108))
         return self
 
     def clear(self):
@@ -1879,8 +2286,10 @@ class Screen:
         self.line(c("+" + "-" * (self.width - 2) + "+", "blue"))
 
     def box_line(self, text, colour=None):
-        inner = self.width - 4
+        inner = max(1, self.width - 4)
         body = fit(text, inner)
+        if colour:
+            body = c(body, colour)
         self.line(c("| ", "blue") + body + c(" |", "blue"))
 
     def flush(self):
@@ -1888,38 +2297,91 @@ class Screen:
 
 
 def read_key(fd):
-    def _read(n=1):
-        return os.read(fd, n).decode("utf-8", "replace")
+    def _read_byte():
+        return os.read(fd, 1)
 
     try:
-        ch = _read()
+        raw = _read_byte()
     except OSError as exc:
         if exc.errno in (errno.EIO, errno.EBADF):
             return "quit"
         raise
-    if ch == "":
+    if not raw:
         return "quit"
-    if ch == "\x1b":
-        ready, _, _ = select.select([fd], [], [], 0.03)
+    b0 = raw[0]
+    if b0 == 0x1B:
+        ready, _, _ = select.select([fd], [], [], 0.08)
         if not ready:
             return "esc"
-        seq = _read()
-        if seq not in ("[", "O"):
+        nxt = _read_byte()
+        if not nxt:
             return "esc"
-        ready, _, _ = select.select([fd], [], [], 0.03)
-        if not ready:
-            return "esc"
-        third = _read()
-        return {
-            "A": "up",
-            "B": "down",
-            "C": "right",
-            "D": "left",
-            "H": "home",
-            "F": "end",
-            "5": "pgup",
-            "6": "pgdown",
-        }.get(third, "esc")
+        if nxt == b"O":
+            ready, _, _ = select.select([fd], [], [], 0.08)
+            if not ready:
+                return ""
+            final = _read_byte()
+            return {
+                b"A": "up",
+                b"B": "down",
+                b"C": "right",
+                b"D": "left",
+                b"H": "home",
+                b"F": "end",
+            }.get(final, "")
+        if nxt == b"[":
+            buf = bytearray()
+            final = b""
+            for _ in range(16):
+                ready, _, _ = select.select([fd], [], [], 0.08)
+                if not ready:
+                    return ""
+                part = _read_byte()
+                if not part:
+                    return ""
+                byte = part[0]
+                if 0x40 <= byte <= 0x7E:
+                    final = part
+                    break
+                buf.append(byte)
+            if not final:
+                return ""
+            params = buf.decode("ascii", "ignore")
+            if final == b"~":
+                code = params.split(";", 1)[0]
+                return {
+                    "1": "home",
+                    "4": "end",
+                    "5": "pgup",
+                    "6": "pgdown",
+                    "7": "home",
+                    "8": "end",
+                    "3": "delete",
+                }.get(code, "")
+            return {
+                b"A": "up",
+                b"B": "down",
+                b"C": "right",
+                b"D": "left",
+                b"H": "home",
+                b"F": "end",
+            }.get(final, "")
+        # Alt+<key> or unrecognized escape prefix: ignore instead of cancelling
+        return ""
+    if b0 >= 0xC0:
+        need = 1 if b0 < 0xE0 else (2 if b0 < 0xF0 else 3)
+        buf = bytearray(raw)
+        for _ in range(need):
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                break
+            part = _read_byte()
+            if not part:
+                break
+            buf.extend(part)
+        ch = buf.decode("utf-8", "replace")
+    else:
+        ch = raw.decode("utf-8", "replace")
     if ch in ("\r", "\n"):
         return "enter"
     if ch == "\t":
@@ -1962,21 +2424,32 @@ class App:
         self.last_batch_cancelled = False
 
     # -- data ---------------------------------------------------------------
-    def reload(self):
+    def reload(self, render=True):
         self.reload_ok = False
         invalidate_catalog_cache()
         _invalidate_secret_cache()
         self.status = "loading models ..."
-        self.render_list()
+        if render:
+            self.render_list()
         try:
             raw = fetch_models(self.key)
         except urllib.error.HTTPError as exc:
             self.status = "9Router replied HTTP %s - check the API key" % exc.code
             self.combos = []
+            self.health = {}
+            self.members = {}
+            self.members_updated = {}
+            self.providers = {}
+            self.conn_health = {}
             return
         except Exception as exc:
-            self.status = "cannot reach 9Router at %s (%s)" % (HOST, type(exc).__name__)
+            self.status = _scrub("cannot reach 9Router at %s (%s)" % (HOST, type(exc).__name__))
             self.combos = []
+            self.health = {}
+            self.members = {}
+            self.members_updated = {}
+            self.providers = {}
+            self.conn_health = {}
             return
         self.members, self.members_updated = fetch_combo_members()
         try:
@@ -2035,7 +2508,7 @@ class App:
         sc.line(meta)
         if self.health:
             extra = "  server    " + ", ".join("%s=%s" % (k, v) for k, v in list(self.health.items())[:4])
-            sc.line(dim(extra[: sc.width - 2]))
+            sc.line(dim(_scrub(extra)[: max(0, sc.width - 2)]))
         sc.rule()
 
     def row_text(self, item, width):
@@ -2102,7 +2575,7 @@ class App:
         )
         sc.line(
             "  " + dim("retry on failure: %s s" % " / ".join(str(x) for x in COOLDOWNS))
-            + "    " + dim(self.status)
+            + "    " + dim(_scrub(self.status))
         )
         sc.flush()
 
@@ -2203,7 +2676,7 @@ class App:
             sc.line(dim("  attempts"))
             for idx, (att, res) in enumerate(history, start=1):
                 state = c("PASS", "green") if res["ok"] else c("FAIL", "red")
-                brief = _scrub(res["error"] or res["content"].strip()[:40] or "-")
+                brief = _scrub(res["error"] or res["content"].strip() or "-")
                 sc.line(
                     "    %d  attempt %d  %s  %s  %s"
                     % (idx, att, state, human_ms(res["total"]), dim(brief[:60]))
@@ -2232,10 +2705,10 @@ class App:
     def run_once(self, tty_fd, model, attempt, history, render_fn=None):
         """Run one streaming request in a thread while drawing live progress.
 
-        Returns the result dict, or None when the user cancelled (esc/enter).
+        Returns the result dict, or None when the user cancelled (esc).
         """
         cancel = threading.Event()
-        cancel_ref = {}
+        cancel_ref = {"lock": threading.Lock(), "resp": None, "aborted": False}
         state = {}
         box = {}
 
@@ -2278,7 +2751,12 @@ class App:
                 ready, _, _ = select.select([tty_fd], [], [], 0.08)
                 if ready:
                     key = read_key(tty_fd)
-                    if key in ("esc", "enter"):
+                    if key == "quit":
+                        cancel.set()
+                        _abort_response(cancel_ref)
+                        thread.join(0.5)
+                        raise KeyboardInterrupt
+                    if key == "esc":
                         cancel.set()
                         _abort_response(cancel_ref)
                         thread.join(0.5)
@@ -2349,7 +2827,7 @@ class App:
                     raise KeyboardInterrupt
                 if key == "c":
                     copied = copy_to_clipboard(_scrub(result["content"] or result["error"]))
-                    self.status = "reply copied to clipboard" if copied else "clipboard copy failed (pbcopy unavailable)"
+                    self.status = "reply copied to clipboard" if copied else "clipboard copy failed (no clipboard tool available)"
                     self.render_result(result, attempt, history)
                     continue
                 if key in ("esc", "q"):
@@ -2395,6 +2873,8 @@ class App:
                     sc.line(fit(row, sc.width))
         sc.line()
         hint_bar(sc, [("up/down", "move"), ("enter", "test this member"), ("a", "test all members"), ("esc", "back")])
+        if self.status:
+            sc.line(dim("  " + _scrub(self.status)))
         sc.flush()
 
     def pick_member(self, tty_fd, combo):
@@ -2407,6 +2887,7 @@ class App:
             if key == "quit":
                 raise KeyboardInterrupt
             if key in ("esc", "q"):
+                self.status = ""
                 return None
             if key in ("up", "left"):
                 idx = max(0, idx - 1)
@@ -2428,10 +2909,14 @@ class App:
     def batch_summary(self, jobs, results):
         prof = current_profile()
         ok = sum(1 for r in results if r and r["ok"])
+        bad = sum(1 for r in results if r and not r["ok"])
+        not_run = len(jobs) - ok - bad
+        header_stats = "%d job(s) | %d pass | %d fail" % (len(jobs), ok, bad)
+        if not_run:
+            header_stats += " | %d not run" % not_run
         lines = [
             "9router combo tester - batch",
-            "mode %s (%s) | %d job(s) | %d pass | %d fail"
-            % (prof["name"], prof["summary"], len(jobs), ok, len(jobs) - ok),
+            "mode %s (%s) | %s" % (prof["name"], prof["summary"], header_stats),
         ]
         for i, ((model, rep, tot), res) in enumerate(zip(jobs, results), start=1):
             tag = "run %d/%d " % (rep, tot) if tot > 1 else ""
@@ -2442,7 +2927,7 @@ class App:
             note = "" if res["ok"] else "  " + diagnose(res)[0]
             lines.append(
                 "%d. %s%s: %s http=%s ttft=%s total=%s%s"
-                % (i, tag, model, state, res["http"], human_ms(res["ttft"]), human_ms(res["total"]), note)
+                % (i, tag, model, state, res["http"] if res["http"] is not None else "-", human_ms(res["ttft"]), human_ms(res["total"]), note)
             )
         return "\n".join(lines)
 
@@ -2464,8 +2949,17 @@ class App:
         note_w = max(8, sc.width - (46 + model_w))
         sc.line(
             dim(
-                ("   #   %-" + str(model_w) + "s %-5s %-7s %-4s %-7s %-7s %s")
-                % ("MODEL", "RUN", "STATUS", "HTTP", "TTFT", "TOTAL", "NOTE")
+                "  %s  %s %s %s %s %s %s %s"
+                % (
+                    fit("#", 2),
+                    fit("MODEL", model_w),
+                    fit("RUN", 5),
+                    fit("STATUS", 7),
+                    fit("HTTP", 4),
+                    fit("TTFT", 7),
+                    fit("TOTAL", 7),
+                    "NOTE",
+                )
             )
         )
         sc.rule("-")
@@ -2479,7 +2973,6 @@ class App:
         end = min(len(jobs), start + height)
         if start > 0:
             sc.line(dim("  ... %d earlier row(s) above" % start))
-        row_fmt = "  %2d  %-" + str(model_w) + "s %-5s %-7s %-4s %-7s %-7s %s"
         for i in range(start, end):
             model, rep, tot = jobs[i]
             res = results[i]
@@ -2487,32 +2980,31 @@ class App:
             if res is not None:
                 st = c("PASS", "green") if res["ok"] else c("FAIL", "red")
                 if res["ok"]:
-                    note = _scrub((res["content"] or "").strip().replace("\n", " ")[:40])
+                    note = _scrub((res["content"] or "").strip()).replace("\r", " ").replace("\n", " ")[:note_w]
                 else:
-                    note = _scrub(diagnose(res)[0])
-                row = row_fmt % (
+                    note = _scrub(diagnose(res)[0]).replace("\r", " ").replace("\n", " ")[:note_w]
+                row = "  %2d  %s %s %s %s %s %s %s" % (
                     i + 1,
-                    model[:model_w],
-                    run_col,
-                    st,
-                    res["http"] or "-",
-                    human_ms(res["ttft"]),
-                    human_ms(res["total"]),
-                    dim(note[:note_w]),
+                    fit(model, model_w),
+                    fit(run_col, 5),
+                    fit(st, 7),
+                    fit(str(res["http"] or "-"), 4),
+                    fit(human_ms(res["ttft"]), 7),
+                    fit(human_ms(res["total"]), 7),
+                    dim(note),
                 )
             elif i == current and not done:
-                row = row_fmt % (
+                row = "  %2d  %s %s %s %s %s %s " % (
                     i + 1,
-                    model[:model_w],
-                    run_col,
-                    c(spin + " RUN", "cyan"),
-                    "-",
-                    "-",
-                    human_ms(elapsed),
-                    "",
+                    fit(model, model_w),
+                    fit(run_col, 5),
+                    fit(c(spin + " RUN", "cyan"), 7),
+                    fit("-", 4),
+                    fit("-", 7),
+                    fit(human_ms(elapsed), 7),
                 )
             else:
-                row = dim(("  %2d  %-" + str(model_w) + "s %-5s %-7s") % (i + 1, model[:model_w], run_col, "waiting"))
+                row = dim("  %2d  %s %s %s" % (i + 1, fit(model, model_w), fit(run_col, 5), fit("waiting", 7)))
             if i == current and not done and res is None:
                 sc.line(HL + BOLD + fit(row, sc.width) + RESET)
             else:
@@ -2634,31 +3126,55 @@ class App:
                     self.status = "batch finished"
                     return jobs, results
                 if key == "enter":
+                    self.status = ""
                     results = [None] * len(jobs)
                     scroll = 0
                     break
                 if key == "t":
-                    failed = [(j, r) for j, r in zip(jobs, results) if r and not r["ok"]]
-                    if not failed:
+                    failed_idx = [i for i, r in enumerate(results) if r and not r["ok"]]
+                    if not failed_idx:
                         self.status = "nothing failed - enter reruns all, esc leaves"
                         continue
-                    jobs = [j for j, _ in failed]
-                    results = [None] * len(jobs)
+                    self.status = ""
+                    for i in failed_idx:
+                        results[i] = None
                     scroll = 0
                     break
                 if key == "c":
                     copied = copy_to_clipboard(_scrub(self.batch_summary(jobs, results)))
-                    self.status = "batch summary copied to clipboard" if copied else "clipboard copy failed (pbcopy unavailable)"
+                    self.status = "batch summary copied to clipboard" if copied else "clipboard copy failed (no clipboard tool available)"
                     continue
 
     # -- providers section ---------------------------------------------------
     def provider_list(self):
         return [self.providers[k] for k in sorted(self.providers, key=lambda s: s.lower())]
 
+    def _active_new_candidates(self, prefix, info=None):
+        """Return catalog 'new' candidates not yet present in current /v1/models."""
+        cat = self.provider_catalogs.get(prefix) or {}
+        if info is None:
+            info = self.providers.get(prefix) or {}
+        aliases = effective_alias_map()
+        srv_bare = {_bare_model_id(prefix, m, aliases) for m in (info.get("models") or [])}
+        return [x for x in (cat.get("new") or []) if x.get("id") and x["id"] not in srv_bare]
+
+    def _prune_catalog_new(self, prefix, model_ids=None):
+        cat = self.provider_catalogs.get(prefix)
+        if not isinstance(cat, dict):
+            return
+        info = self.providers.get(prefix) or {}
+        aliases = effective_alias_map()
+        drop = {_bare_model_id(prefix, m, aliases) for m in (info.get("models") or [])}
+        if model_ids:
+            drop.update(_bare_model_id(prefix, m, aliases) for m in model_ids if m)
+        cat["new"] = [x for x in (cat.get("new") or []) if x.get("id") not in drop]
+
     def provider_models(self, info):
         """[(full model id, origin)]: 'srv' = 9Router /v1/models, 'known' = lock/default only,
         'new' = listed by the provider's server but not in 9Router yet."""
-        prefix = info["prefix"]
+        prefix = info.get("prefix") or ""
+        if not prefix:
+            return []
         aliases = effective_alias_map()
         rows = [(mid, "srv") for mid in (info.get("models") or [])]
         seen = {_bare_model_id(prefix, mid, aliases) for mid, _ in rows}
@@ -2673,8 +3189,7 @@ class App:
             if bare not in seen:
                 rows.append((mid, "known"))
                 seen.add(bare)
-        cat = self.provider_catalogs.get(prefix) or {}
-        for cand in cat.get("new") or []:
+        for cand in self._active_new_candidates(prefix, info):
             bare = cand.get("id") or ""
             if bare and bare not in seen:
                 rows.append((_full_model_id(prefix, bare, aliases), "new"))
@@ -2715,7 +3230,7 @@ class App:
         sc.line()
         hint_bar(sc, [("up/down", "move"), ("enter", "open provider"), ("r", "reload"), ("esc", "back to combos")])
         if self.status:
-            sc.line(dim("  " + self.status))
+            sc.line(dim("  " + _scrub(self.status)))
         sc.flush()
 
     def loop_providers(self, tty_fd):
@@ -2735,19 +3250,26 @@ class App:
             if key in ("up", "left"):
                 idx = max(0, idx - 1)
             elif key in ("down", "right"):
-                idx = min(len(rows) - 1, idx + 1)
+                if rows:
+                    idx = min(len(rows) - 1, idx + 1)
             elif key == "home":
                 idx = 0
             elif key == "end":
-                idx = len(rows) - 1
+                idx = max(0, len(rows) - 1)
             elif key in ("r", "refresh"):
+                invalidate_catalog_cache()
+                _invalidate_secret_cache()
                 try:
                     self.providers = fetch_providers(self.key)
+                    self.status = "%d providers loaded" % len(self.providers)
                 except Exception:
                     self.status = "reload failed"
                 rows = self.provider_list()
                 idx = max(0, min(idx, max(0, len(rows) - 1)))
             elif key == "enter":
+                if not rows:
+                    self.status = "no providers loaded"
+                    continue
                 self.prov_index = idx
                 self.loop_provider_detail(tty_fd, rows[idx]["prefix"])
                 rows = self.provider_list()
@@ -2823,21 +3345,23 @@ class App:
                     sc.line("        in 9Router but not upstream: " + ", ".join(missing[:8])[: sc.width - 34])
         cat = self.provider_catalogs.get(prefix)
         if cat:
+            active_new = self._active_new_candidates(prefix, info)
             bits = ", ".join(
                 "%s %d%s" % (s.get("name"), s.get("count", 0), " ERR" if s.get("error") else "")
                 for s in cat.get("sources") or []
             )
-            sc.line("  server catalog  %s   new: %d" % (bits, len(cat.get("new") or [])))
-            for cand in (cat.get("new") or [])[:6]:
+            sc.line("  server catalog  %s   new: %d" % (bits, len(active_new)))
+            for cand in active_new[:6]:
                 line = "        + %s  [%s%s]" % (
                     cand.get("id"),
                     ",".join(cand.get("sources") or []),
                     ", disabled" if cand.get("disabled") else "",
                 )
-                sc.line(dim(line[: sc.width - 4]))
+                sc.line(dim(line[: max(0, sc.width - 4)]))
             for src in cat.get("sources") or []:
                 if src.get("error"):
-                    sc.line(c("        %s error: %s" % (src.get("name"), src.get("error"))[: sc.width - 8], "yellow"))
+                    err_line = "        %s error: %s" % (src.get("name"), _scrub(src.get("error") or ""))
+                    sc.line(c(err_line[: max(0, sc.width - 8)], "yellow"))
         direct = self.provider_direct.get(prefix)
         if direct:
             sc.line(
@@ -2910,15 +3434,19 @@ class App:
         sc.flush()
         while True:
             key = read_key(tty_fd)
-            if key == "y":
+            low = key.lower() if isinstance(key, str) else ""
+            if low == "y":
                 return True
-            if key in ("n", "esc", "quit", "q", "enter"):
+            if low in ("n", "esc", "quit", "q", "enter"):
                 return False
 
     def loop_provider_detail(self, tty_fd, prefix):
         idx = 0
         while True:
-            info = self.providers.get(prefix) or {}
+            info = self.providers.get(prefix)
+            if not info:
+                self.status = "provider %s is no longer available" % prefix
+                return
             models = self.provider_models(info)
             idx = max(0, min(idx, max(0, len(models) - 1)))
             self.screen.refresh_size()
@@ -2941,6 +3469,7 @@ class App:
                 _invalidate_secret_cache()
                 try:
                     self.providers = fetch_providers(self.key)
+                    self.status = "refreshed %s" % prefix
                 except Exception:
                     self.status = "refresh failed"
             elif key == "c":
@@ -2979,6 +3508,7 @@ class App:
                     self.status = "cancelled - nothing changed"
                     continue
                 self.status = "adding %s ..." % mid
+                self.render_provider_detail(prefix, idx, models)
                 try:
                     res = add_model_to_provider(prefix, mid, (meta or {}).get("name"))
                 except Exception as exc:
@@ -2987,12 +3517,13 @@ class App:
                     self.providers = fetch_providers(self.key)
                 except Exception:
                     pass
+                if res.get("ok"):
+                    self._prune_catalog_new(prefix, [mid])
                 self.status = ("add %s: %s (%s) %s" % (
                     "OK" if res["ok"] else "FAILED", mid, res["action"], res["detail"] or "added + verified in /v1/models"
                 ))[: self.screen.width - 6]
             elif key == "b":
-                cat = self.provider_catalogs.get(prefix) or {}
-                all_new = [x for x in (cat.get("new") or []) if x.get("id")]
+                all_new = self._active_new_candidates(prefix, info)
                 todo = [x for x in all_new if "live" in (x.get("sources") or [])]
                 if not todo:
                     if all_new:
@@ -3005,20 +3536,37 @@ class App:
                 if not self.ask_confirm(tty_fd, "Add %d new models to 9Router provider %s? (%s)" % (len(todo), prefix, names)):
                     self.status = "cancelled - nothing changed"
                     continue
-                okc = 0
+                added = 0
+                already = 0
+                failed = []
+                succeeded_ids = []
                 for pos, cand in enumerate(todo, start=1):
                     self.status = "adding %s (%d/%d) ..." % (cand["id"], pos, len(todo))
+                    self.render_provider_detail(prefix, idx, models)
                     try:
                         res = add_model_to_provider(prefix, cand["id"], cand.get("name"))
                         if res["ok"]:
-                            okc += 1
-                    except Exception:
-                        continue
+                            succeeded_ids.append(cand["id"])
+                            if res.get("action") == "already":
+                                already += 1
+                            else:
+                                added += 1
+                        else:
+                            failed.append("%s: %s" % (cand["id"], res.get("detail") or res.get("action") or "failed"))
+                    except Exception as exc:
+                        failed.append("%s: %s" % (cand["id"], _scrub(str(exc))))
                 try:
                     self.providers = fetch_providers(self.key)
                 except Exception:
                     pass
-                self.status = "added %d/%d new models to %s" % (okc, len(todo), prefix)
+                if succeeded_ids:
+                    self._prune_catalog_new(prefix, succeeded_ids)
+                msg = "added %d/%d new models to %s" % (added, len(todo), prefix)
+                if already:
+                    msg += " (%d already listed)" % already
+                if failed:
+                    msg += " | %d failed: %s" % (len(failed), failed[0])
+                self.status = _scrub(msg)[: self.screen.width - 6]
             elif key == "d":
                 if not models:
                     self.status = "no model to probe directly"
@@ -3058,9 +3606,9 @@ class App:
                 if models:
                     self.start_target(tty_fd, models[idx][0], "provider %s model (direct call, no combo)" % prefix)
             elif key == "a":
-                mids = [m for m, _ in models]
+                mids = [m for m, origin in models if origin != "new"]
                 if not mids:
-                    self.status = "provider has no models"
+                    self.status = "provider has no registered models to test"
                     continue
                 jobs, results = self.run_batch(tty_fd, mids, "all models of provider %s" % prefix)
                 if jobs is not None:
@@ -3179,6 +3727,15 @@ class App:
         self.reload()
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sighup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+
+        def _handle_term(signum, frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, _handle_term)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _handle_term)
         try:
             tty.setcbreak(fd)
             sys.stdout.write(ESC + "?25l")
@@ -3204,8 +3761,8 @@ class App:
                 elif key in ("r", "refresh"):
                     self.reload()
                 elif key == "p":
-                    self.loop_providers(fd)
                     self.status = ""
+                    self.loop_providers(fd)
                 elif key == "l":
                     ACTIVE_MODE = MODE_ORDER[(MODE_ORDER.index(ACTIVE_MODE) + 1) % len(MODE_ORDER)]
                     self.status = "mode: %s" % ACTIVE_MODE
@@ -3240,6 +3797,9 @@ class App:
         except KeyboardInterrupt:
             pass
         finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if hasattr(signal, "SIGHUP") and prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
             sys.stdout.write(ESC + "?25h" + RESET)
             sys.stdout.write(ESC + "H" + ESC + "2J")
@@ -3248,11 +3808,30 @@ class App:
 
 
 def copy_to_clipboard(text):
-    try:
-        proc = subprocess.run(["pbcopy"], input=(text or "").encode("utf-8"))
-        return proc.returncode == 0
-    except Exception:
-        return False
+    data = (text or "").encode("utf-8")
+    candidates = (
+        ["pbcopy"],
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+        ["clip"],
+    )
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=data,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 # ----------------------------------------------------------------------------
@@ -3260,32 +3839,33 @@ def copy_to_clipboard(text):
 # ----------------------------------------------------------------------------
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Test 9Router combos interactively.")
-    parser.add_argument("--list", action="store_true", help="print combos and exit")
-    parser.add_argument("--self-test", metavar="MODEL", help="run one test and print the result")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--list", action="store_true", help="print combos and exit")
+    mode_group.add_argument("--self-test", metavar="MODEL", help="run one test and print the result")
+    mode_group.add_argument("--no-tui", action="store_true", help="force plain output")
+    mode_group.add_argument(
+        "--test-members",
+        metavar="COMBO",
+        help="test every member of COMBO directly (no combo fallback) and print a table",
+    )
+    mode_group.add_argument(
+        "--providers", action="store_true", help="list provider prefixes from 9Router and exit"
+    )
+    mode_group.add_argument(
+        "--provider",
+        metavar="PREFIX",
+        help="inspect one provider: connection health, model list, upstream catalog probe",
+    )
     parser.add_argument(
         "--retry",
         action="store_true",
         help="with --self-test: keep retrying on failure (cooldowns %s)" % ",".join(str(x) for x in COOLDOWNS),
-    )
-    parser.add_argument("--no-tui", action="store_true", help="force plain output")
-    parser.add_argument(
-        "--test-members",
-        metavar="COMBO",
-        help="test every member of COMBO directly (no combo fallback) and print a table",
     )
     parser.add_argument(
         "--mode",
         choices=MODE_ORDER,
         default="quick",
         help="test profile: quick, long or heavy (default quick)",
-    )
-    parser.add_argument(
-        "--providers", action="store_true", help="list provider prefixes from 9Router and exit"
-    )
-    parser.add_argument(
-        "--provider",
-        metavar="PREFIX",
-        help="inspect one provider: connection health, model list, upstream catalog probe",
     )
     parser.add_argument(
         "--model", metavar="MODEL", help="with --provider: test this model via 9Router (and directly)"
@@ -3307,6 +3887,21 @@ def main(argv=None):
     if args.add_model and not args.provider:
         print("--add-model needs --provider PREFIX (the provider whose list gets the model)")
         return 2
+    if args.model and not args.provider:
+        print("--model needs --provider PREFIX")
+        return 2
+    if args.all and not args.provider:
+        print("--all needs --provider PREFIX")
+        return 2
+    if args.yes and not args.add_model:
+        print("--yes needs --add-model MODEL")
+        return 2
+    if args.retry and not args.self_test:
+        print("--retry needs --self-test MODEL")
+        return 2
+    if args.provider and sum(bool(x) for x in (args.add_model, args.model, args.all)) > 1:
+        print("--add-model, --model, and --all cannot be combined")
+        return 2
 
     key, source = load_key()
     if not key:
@@ -3321,7 +3916,7 @@ def main(argv=None):
         try:
             models = fetch_models(key)
         except Exception as exc:
-            print("cannot reach %s: %s" % (HOST, exc))
+            print(_scrub("cannot reach %s: %s" % (HOST, exc)))
             return 1
         members, _ = fetch_combo_members()
         combos = sorted(
@@ -3337,7 +3932,7 @@ def main(argv=None):
         try:
             infos = fetch_providers(key)
         except Exception as exc:
-            print("cannot reach %s: %s" % (HOST, exc))
+            print(_scrub("cannot reach %s: %s" % (HOST, exc)))
             return 1
         print("%d providers on %s" % (len(infos), HOST))
         for prefix in sorted(infos, key=lambda s: s.lower()):
@@ -3448,7 +4043,11 @@ def main(argv=None):
                 return 1
             approved = bool(args.yes)
             if not approved and sys.stdin.isatty():
-                ans = input("Add %s/%s to 9Router provider list? [y/N] " % (info["prefix"], target))
+                try:
+                    ans = input("Add %s/%s to 9Router provider list? [y/N] " % (info["prefix"], target))
+                except (EOFError, KeyboardInterrupt):
+                    print("\ncancelled - nothing changed")
+                    return 130
                 approved = ans.strip().lower() in ("y", "yes")
             if not approved:
                 print("not approved - nothing changed (interactive answer or --yes required)")
@@ -3464,33 +4063,46 @@ def main(argv=None):
         jobs = results = None
         if args.model:
             mid = _full_model_id(info["prefix"], args.model)
-            res = run_test(mid, key)
-            label, hint = diagnose(res)
-            print("test   : %s  %s http=%s ttft=%s total=%s chars=%d  %s" % (
-                mid, "PASS" if res["ok"] else "FAIL", res["http"] or "-", human_ms(res["ttft"]),
-                human_ms(res["total"]), len(res.get("content") or ""), label if not res["ok"] else _scrub((res.get("content") or "").strip()[:60])))
-            if res["error"]:
-                print("         error: %s" % _scrub(res["error"])[:220])
-            if hint:
-                print("         hint : %s" % hint)
+            prof = current_profile()
+            repeats = max(1, int(prof["repeats"]))
+            jobs = [(mid, r + 1, repeats) for r in range(repeats)]
+            results = []
+            fails = 0
+            for pos, (_, rep, tot) in enumerate(jobs, start=1):
+                res = run_test(mid, key)
+                results.append(res)
+                label, hint = diagnose(res)
+                run_txt = ("run %d/%d " % (rep, tot)) if tot > 1 else ""
+                print("test   : %s  %s%s http=%s ttft=%s total=%s chars=%d  %s" % (
+                    mid, run_txt, "PASS" if res["ok"] else "FAIL", res["http"] or "-", human_ms(res["ttft"]),
+                    human_ms(res["total"]), len(res.get("content") or ""),
+                    label if not res["ok"] else _scrub((res.get("content") or "").strip()).replace("\r", " ").replace("\n", " ")[:60]))
+                if not res["ok"]:
+                    fails += 1
+                    if res["error"]:
+                        print("         error: %s" % _scrub(res["error"])[:220])
+                    if hint:
+                        print("         hint : %s" % hint)
+                log_event({"kind": "provider-test", "prefix": info["prefix"], "model": mid,
+                           "run": "%d/%d" % (rep, tot) if tot > 1 else "",
+                           "ok": res["ok"], "http": res["http"], "ttft": res["ttft"], "total": res["total"],
+                           "chars": len(res.get("content") or ""), "models": res.get("models") or [],
+                           "mode": res.get("mode", ""), "diagnosis": "" if res["ok"] else label})
             direct = upstream_direct_probe(info, mid)
             dlabel, _ = diagnose(direct)
             print("direct : %s  %s http=%s total=%s  %s" % (
                 mid, "PASS" if direct["ok"] else "FAIL", direct["http"] or "-",
-                human_ms(direct["total"]), dlabel if not direct["ok"] else _scrub((direct.get("content") or "").strip()[:60])))
+                human_ms(direct["total"]),
+                dlabel if not direct["ok"] else _scrub((direct.get("content") or "").strip()).replace("\r", " ").replace("\n", " ")[:60]))
             if direct["error"]:
                 print("         error: %s" % _scrub(direct["error"])[:220])
-            log_event({"kind": "provider-test", "prefix": info["prefix"], "model": mid,
-                       "ok": res["ok"], "http": res["http"], "ttft": res["ttft"], "total": res["total"],
-                       "chars": len(res.get("content") or ""), "models": res.get("models") or [],
-                       "diagnosis": "" if res["ok"] else label})
             log_event({"kind": "provider-direct", "prefix": info["prefix"], "model": mid,
                        "ok": direct["ok"], "http": direct["http"], "total": direct["total"],
                        "chars": len(direct.get("content") or ""), "diagnosis": "" if direct["ok"] else dlabel})
-            text = build_provider_report(info, catalog, direct, [(mid, 1, 1)], [res])
+            text = build_provider_report(info, catalog, direct, jobs, results)
             path = save_provider_report(text, info["prefix"])
             print("report : %s" % pretty_path(path) if path else "report : (failed)")
-            return 0 if res["ok"] else 1
+            return 0 if fails == 0 else 1
         if args.all:
             if not models:
                 print("provider has no models to test")
@@ -3505,7 +4117,7 @@ def main(argv=None):
                 res = run_test(mid, key)
                 results[pos - 1] = res
                 label, hint = diagnose(res)
-                note = (res.get("content") or "").strip().replace("\n", " ")[:60] if res["ok"] else label
+                note = _scrub((res.get("content") or "").strip()).replace("\r", " ").replace("\n", " ")[:60] if res["ok"] else label
                 run_txt = ("run %d/%d " % (rep, tot)) if tot > 1 else ""
                 print("%d/%d %-30s %s%s http=%s ttft=%s total=%s chars=%d  %s" % (
                     pos, len(jobs), mid, run_txt, "PASS" if res["ok"] else "FAIL", res["http"] or "-",
@@ -3650,10 +4262,10 @@ def main(argv=None):
             sys.stdout.flush()
             attempt += 1
 
-    if args.no_tui or not sys.stdin.isatty():
+    if args.no_tui or not sys.stdin.isatty() or not sys.stdout.isatty():
         app = App(key, source)
-        app.reload()
-        print(app.status)
+        app.reload(render=False)
+        print(_scrub(app.status))
         for item in app.combos:
             print("  %-22s %s" % (item["id"], ", ".join(app.members.get(item["id"], []))))
         return 0 if app.reload_ok else 1
@@ -3665,5 +4277,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
     except BrokenPipeError:
         sys.exit(0)
