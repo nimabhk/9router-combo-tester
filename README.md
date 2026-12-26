@@ -118,6 +118,6 @@ Inside the providers section (`p`), press `enter` on a provider to inspect its m
 
 ## License
 
-Copyright (c) 2026 Nima Behkar (https://nimabehkar.ir)
+Required Notice: Copyright (c) 2026 Nima Behkar (https://nimabehkar.ir)
 
-Free for personal use, testing/evaluation, and non-commercial academic or scientific research conducted by accredited or reputable institutions. Commercial use requires a separate written commercial license from https://nimabehkar.ir. See [LICENSE](./LICENSE) for full terms.
+Licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Free for noncommercial use. Commercial use requires a separate written commercial license via [nimabehkar.ir](https://nimabehkar.ir).
