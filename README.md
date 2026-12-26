@@ -4,6 +4,8 @@ A single-file, dependency-free interactive terminal client (`.command`) and CLI 
 
 > **Note:** This project is a companion utility for [9Router](https://github.com/decolua/9router) ([9router.com](https://9router.com)) — it is **not** a standalone application. You need a running 9Router instance to list combos, inspect providers, and run requests.
 
+![9Router Combo Tester main menu](./assets/main-menu.jpg)
+
 - Lists 9Router combos and provider prefixes with connection health from 9Router's SQLite database (read-only).
 - Sends real streaming requests (or batch/direct upstream probes) and reports TTFT, total latency, HTTP status, exact answering upstream model IDs, token usage, and structured failure diagnosis.
 - Includes bounded, opt-in retries with visible cooldowns, interactive provider/model inspection, catalog diffing, safe model enable/add flows, and scrubbed JSONL/Markdown logging.
